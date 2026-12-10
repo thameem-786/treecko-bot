@@ -1,0 +1,6 @@
+{
+  "name": "Treecko Bot",
+  "description": "Desktop companion robot dashboard, Face Studio, USB Serial Monitor, Live Vision, offline Treecko Assistant, and ESP32 IoT controller.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

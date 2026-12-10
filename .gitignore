@@ -1,0 +1,15 @@
+node_modules/
+build/
+dist/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+treecko.db
+*.zip
+backend/static/
+backend/venv/
+venv/
+__pycache__/
+*.pyc
