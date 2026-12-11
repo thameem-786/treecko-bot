@@ -56,6 +56,8 @@ def health():
             "service": "treecko-bot",
             "runtime": "python-flask",
             "opencv_available": OPENCV_AVAILABLE,
+            "gemini_key_set": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+            "gemini_model": os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite"),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     )
