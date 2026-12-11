@@ -70,6 +70,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Gemini-powered answer for questions outside the preset list
+  askAi: async (question: string): Promise<string> => {
+    const res = await fetch('/api/ask', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+    const j = (await res.json().catch(() => ({}))) as { answer?: string; error?: string };
+    if (!res.ok || !j.answer) throw new Error(j.error || `AI request failed (HTTP ${res.status})`);
+    return j.answer;
+  },
+
   // Server-side text-to-speech (MP3) used when the browser has no speech voices
   fetchTtsAudio: async (text: string): Promise<Blob> => {
     const res = await fetch('/api/tts', {

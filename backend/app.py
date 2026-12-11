@@ -1,6 +1,10 @@
 import base64
 import io
+import json
 import os
+import time
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 
 from flask import Flask, jsonify, request, send_file, send_from_directory
@@ -279,6 +283,78 @@ def vision_detect():
         )
     except Exception as exc:
         return jsonify({"error": f"OpenCV processing error: {exc}"}), 500
+
+
+# ---------------------------------------------------------------------------
+# Gemini AI answers for questions outside the 10 preset ones.
+# Set GEMINI_API_KEY in Render -> Environment (free key from https://aistudio.google.com/apikey).
+# Optional: GEMINI_MODEL (default gemini-3.1-flash-lite).
+# ---------------------------------------------------------------------------
+_ai_calls: list = []
+AI_MAX_PER_MINUTE = 12  # protects the free-tier quota
+
+
+@app.route("/api/ask", methods=["POST"])
+def ask_ai():
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return jsonify({"error": "AI is not set up. Add GEMINI_API_KEY in Render > Environment."}), 503
+
+    data = request.get_json(silent=True) or {}
+    question = str(data.get("question") or "").strip()[:300]
+    if not question:
+        return jsonify({"error": "Question is required."}), 400
+
+    now = time.time()
+    _ai_calls[:] = [t for t in _ai_calls if now - t < 60]
+    if len(_ai_calls) >= AI_MAX_PER_MINUTE:
+        return jsonify({"error": "Too many questions. Please wait a minute."}), 429
+    _ai_calls.append(now)
+
+    model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    body = {
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": (
+                        "You are Treecko Bot, a friendly small desk robot with an OLED face. "
+                        "Answer in at most two short sentences, in plain text only: no markdown, "
+                        "no lists, no emojis. Be simple and clear."
+                    )
+                }
+            ]
+        },
+        "contents": [{"role": "user", "parts": [{"text": question}]}],
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 400},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", "")
+        except Exception:
+            pass
+        return jsonify({"error": f"Gemini error {exc.code}: {detail or exc.reason}"}), 502
+    except Exception as exc:
+        return jsonify({"error": f"Could not reach Gemini: {exc}"}), 502
+
+    try:
+        parts = payload["candidates"][0]["content"]["parts"]
+        answer = " ".join(str(p.get("text", "")) for p in parts if not p.get("thought")).strip()
+    except Exception:
+        answer = ""
+    if not answer:
+        return jsonify({"error": "Gemini returned no answer."}), 502
+    return jsonify({"answer": answer[:400], "model": model})
 
 
 @app.route("/api/tts", methods=["POST"])

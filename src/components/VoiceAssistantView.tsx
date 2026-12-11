@@ -33,6 +33,7 @@ interface LogEntry {
   question: string;
   answer: string;
   source: 'typed' | 'mic' | 'preset';
+  viaAi?: boolean;
 }
 
 export function VoiceAssistantView({
@@ -52,6 +53,8 @@ export function VoiceAssistantView({
   const [currentA, setCurrentA] = useState('');
   const [micMessage, setMicMessage] = useState('');
   const [audioMessage, setAudioMessage] = useState('');
+  const [thinking, setThinking] = useState(false);
+  const [aiMessage, setAiMessage] = useState('');
   const [engineLabel, setEngineLabel] = useState('checking…');
   const [log, setLog] = useState<LogEntry[]>([]);
 
@@ -247,7 +250,32 @@ export function VoiceAssistantView({
       clearChunkTimer();
       if (ttsSupported) window.speechSynthesis.cancel();
 
-      const result = findAnswer(question, statusRef.current);
+      stopAudioElement();
+      clearWatchdog();
+      setAiMessage('');
+      let result = findAnswer(question, statusRef.current);
+      let viaAi = false;
+      if (!result.matchedId) {
+        // Not one of the 10 presets -> ask Gemini (free API key set on the server)
+        setCurrentQ(question);
+        setCurrentA('');
+        setThinking(true);
+        void onOledText('Thinking...');
+        try {
+          const aiText = (await api.askAi(question))
+            .replace(/[*_#`>]/g, '')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 300);
+          if (token !== runTokenRef.current) return;
+          result = { text: aiText, expression: 'happy', matchedId: 'ai' };
+          viaAi = true;
+        } catch (err) {
+          if (token !== runTokenRef.current) return;
+          setAiMessage(err instanceof Error ? err.message : 'AI is not available.');
+        }
+        setThinking(false);
+      }
       setCurrentQ(question);
       setCurrentA(result.text);
       setLog((prev) => [
@@ -258,6 +286,7 @@ export function VoiceAssistantView({
           question,
           answer: result.text,
           source,
+          viaAi,
         },
       ]);
 
@@ -459,12 +488,19 @@ export function VoiceAssistantView({
 
           {/* Answer display */}
           <div className="mt-4 min-h-[110px] rounded-xl border border-[#102a5c]/15 bg-[#f8fafc] p-4 dark:border-cyan-400/20 dark:bg-slate-950/60">
-            {currentA ? (
+            {thinking ? (
+              <p className="text-sm font-medium text-[#475e84] dark:text-slate-300">
+                <span className="animate-pulse">Thinking…</span>
+              </p>
+            ) : currentA ? (
               <>
                 <p className="text-xs font-medium text-[#475e84] dark:text-slate-400">You asked: {currentQ}</p>
                 <p className="mt-2 text-base font-semibold leading-relaxed text-[#0b1f44] dark:text-sky-50">
                   {currentA}
                 </p>
+                {aiMessage && (
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">AI answer unavailable: {aiMessage}</p>
+                )}
                 {speaking && (
                   <p className="mt-2 flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-300">
                     <Volume2 className="h-3.5 w-3.5 animate-pulse" /> Speaking…
@@ -473,7 +509,7 @@ export function VoiceAssistantView({
               </>
             ) : (
               <p className="text-sm text-[#475e84] dark:text-slate-400">
-                The answer will appear here. Pick one of the 10 questions below, type, or tap the mic.
+                The answer will appear here. Pick one of the 10 questions below, or type / speak any other question and Gemini AI will answer.
               </p>
             )}
           </div>
@@ -530,7 +566,7 @@ export function VoiceAssistantView({
             {[...log].reverse().map((entry) => (
               <div key={entry.id} className="rounded-xl border border-[#102a5c]/10 p-3 dark:border-slate-800/80">
                 <p className="text-[11px] font-mono text-[#475e84] dark:text-slate-500">
-                  {entry.time} · {entry.source === 'mic' ? 'mic' : entry.source === 'typed' ? 'typed' : 'preset'}
+                  {entry.time} · {entry.source === 'mic' ? 'mic' : entry.source === 'typed' ? 'typed' : 'preset'}{entry.viaAi ? ' · Gemini AI' : ''}
                 </p>
                 <p className="mt-1 text-sm font-medium text-[#0b1f44] dark:text-sky-100">{entry.question}</p>
                 <p className="mt-1 text-sm text-[#475e84] dark:text-slate-300">{entry.answer}</p>
