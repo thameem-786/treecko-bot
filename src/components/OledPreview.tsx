@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ExpressionType, RobotStatus } from '../types/treecko';
+import { voiceState } from '../services/voiceState';
 
 interface OledPreviewProps {
   status: RobotStatus;
@@ -643,7 +644,23 @@ export function OledPreview({
       // Mouth rendering (smoothly morphs curve, O-ring, and angry zigzag)
       const mouthX = 64 + gazeXRef.current * 0.25;
       const mouthY = 43.5 + idleBob * 0.6;
-      const standardMouthAlpha = Math.max(0, 1 - pose.mouthOpenAlpha - pose.mouthZigzagAlpha * 0.85);
+      const isTalking = voiceState.isSpeaking();
+      const standardMouthAlpha = isTalking
+        ? 0
+        : Math.max(0, 1 - pose.mouthOpenAlpha - pose.mouthZigzagAlpha * 0.85);
+
+      // Talking mouth: opens and closes while the laptop speaker is speaking
+      if (isTalking) {
+        const open = 1.2 + Math.abs(Math.sin(tSec * 11)) * 3.8 + Math.abs(Math.sin(tSec * 6.7)) * 1.6;
+        ctx.save();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = fg;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(mouthX, mouthY + 1, 5.2, open, 0, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
 
       if (standardMouthAlpha > 0.02) {
         ctx.save();

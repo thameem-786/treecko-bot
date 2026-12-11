@@ -158,6 +158,12 @@ unsigned long lastAnimFrameMs       = 0;
 uint8_t animPhase                   = 0;
 bool oledNeedsRedraw                = true;
 
+// Talking mouth (dashboard Voice Assistant sends SPEAK:ON / SPEAK:OFF)
+bool talking                        = false;
+uint8_t talkPhase                   = 0;
+unsigned long lastTalkFrameMs       = 0;
+unsigned long talkStartMs           = 0;
+
 // Head servo 30-second auto-scan state machine
 enum HeadScanPhase {
   SCAN_IDLE = 0,
@@ -755,6 +761,13 @@ void drawOledFacesAndHud() {
     }
   }
 
+  // Talking mouth overlay while the laptop speaker is speaking
+  if (talking && !isBlinking) {
+    display.fillRect(52, 37, 24, 14, SSD1306_BLACK);
+    int mouthH = 3 + (talkPhase % 4) * 3;          // 3,6,9,12 px
+    display.drawRoundRect(58, 44 - mouthH / 2, 12, mouthH, 2, SSD1306_WHITE);
+  }
+
   // Bottom Status / Greeting / Chatbot Summary Bar (y: 53..63)
   display.drawFastHLine(0, 52, SCREEN_WIDTH, SSD1306_WHITE);
   display.setCursor(0, 55);
@@ -786,6 +799,18 @@ void updateAnimationsAndOled() {
     isBlinking = false;
     nextBlinkAtMs = now + blinkPeriod + random(400, 1800);
     oledNeedsRedraw = true;
+  }
+
+  // Animate the talking mouth; auto-stop after 25 s if the dashboard disconnects
+  if (talking) {
+    if (now - talkStartMs > 25000UL) {
+      talking = false;
+      oledNeedsRedraw = true;
+    } else if (now - lastTalkFrameMs >= 130) {
+      lastTalkFrameMs = now;
+      talkPhase = (talkPhase + 1) % 8;
+      oledNeedsRedraw = true;
+    }
   }
 
   unsigned long frameInterval = (unsigned long)(420.0f / animationSpeed);
@@ -1099,6 +1124,12 @@ void handleSerialCommand(String cmd) {
     oledEnabled = true;
     oledNeedsRedraw = true;
     Serial.println("[SERIAL] OLED message -> " + oledSummaryText);
+  } else if (upper == "SPEAK:ON" || upper == "SPEAK:OFF") {
+    talking = (upper == "SPEAK:ON");
+    talkStartMs = millis();
+    talkPhase = 0;
+    oledNeedsRedraw = true;
+    Serial.println(talking ? "[SERIAL] Speaking mouth ON" : "[SERIAL] Speaking mouth OFF");
   } else {
     Serial.println("[SERIAL] Unknown command '" + cmd + "'. Type HELP");
   }

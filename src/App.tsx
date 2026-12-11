@@ -7,6 +7,7 @@ import {
   FileText,
   LayoutDashboard,
   Menu,
+  Mic,
   Moon,
   Settings,
   Smile,
@@ -29,6 +30,7 @@ import { StartupSplash } from './components/StartupSplash';
 import { DashboardView } from './components/DashboardView';
 import { FaceStudioView } from './components/FaceStudioView';
 import { LiveCameraView } from './components/LiveCameraView';
+import { VoiceAssistantView } from './components/VoiceAssistantView';
 import { SerialMonitorView, type SerialLogLine } from './components/SerialMonitorView';
 import { SettingsView } from './components/SettingsView';
 import { HardwareGuideView } from './components/HardwareGuideView';
@@ -87,6 +89,7 @@ const NAV_ITEMS: { id: ActiveTab; label: string; icon: typeof LayoutDashboard }[
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
   { id: 'face-studio', label: 'Face Studio', icon: Smile },
   { id: 'live-camera', label: 'Live Camera', icon: Camera },
+  { id: 'voice-assistant', label: 'Voice Assistant', icon: Mic },
   { id: 'serial-monitor', label: 'Serial Monitor', icon: Terminal },
   { id: 'settings', label: 'Settings', icon: Settings },
   { id: 'hardware-guide', label: 'Hardware Guide', icon: BookOpen },
@@ -603,6 +606,11 @@ export default function App() {
     }
   };
 
+  // Voice assistant: tell the robot (USB / Wi-Fi) when the laptop is speaking so the OLED can animate
+  const handleVoiceSpeaking = (speaking: boolean) => {
+    if (serialConnected) void sendSerialRaw(speaking ? 'SPEAK:ON' : 'SPEAK:OFF');
+  };
+
   const handleClearChat = async () => {
     await api.clearChatHistory();
     setMessages([]);
@@ -1065,6 +1073,20 @@ export default function App() {
                       handleSaveSettings({ auto_emotion_mode: enabled })
                     }
                     onEnableWebcamSetting={() => handleSaveSettings({ webcam_enabled: true })}
+                  />
+                )}
+
+                {activeTab === 'voice-assistant' && (
+                  <VoiceAssistantView
+                    status={status}
+                    serialConnected={serialConnected}
+                    directLanConnected={directLanConnected}
+                    onSetFace={handleSelectFace}
+                    onOledText={(text) => handleUpdateOled({ summary_text: text })}
+                    onSpeakingChange={handleVoiceSpeaking}
+                    onToggleSpeaker={() =>
+                      handleSaveSettings({ speaker_enabled: !status.settings.speaker_enabled })
+                    }
                   />
                 )}
 

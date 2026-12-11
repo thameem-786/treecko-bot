@@ -168,6 +168,7 @@ export type ActiveTab =
   | 'dashboard'
   | 'face-studio'
   | 'live-camera'
+  | 'voice-assistant'
   | 'serial-monitor'
   | 'settings'
   | 'hardware-guide'

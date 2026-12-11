@@ -1,3 +1,4 @@
+import { detectEmotions, emotionModelReady, loadEmotionModel } from '../services/emotionAI';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, Camera, CameraOff, CheckCircle2, Sparkles } from 'lucide-react';
 import { EXPRESSIONS, type ExpressionType, type RobotStatus } from '../types/treecko';
@@ -194,7 +195,7 @@ export function LiveCameraView({
   const [facesCount, setFacesCount] = useState(0);
   const [detectedEmotion, setDetectedEmotion] = useState<ExpressionType | null>(null);
   const [confidencePct, setConfidencePct] = useState(0);
-  const [engineLabel, setEngineLabel] = useState<'browser-facedetector' | 'browser-canvas' | 'opencv-haar'>('browser-canvas');
+  const [engineLabel, setEngineLabel] = useState<'browser-faceapi' | 'browser-facedetector' | 'browser-canvas' | 'opencv-haar'>('browser-canvas');
   const [openCvAvailable, setOpenCvAvailable] = useState(false);
 
   useEffect(() => {
@@ -294,6 +295,10 @@ export function LiveCameraView({
 
     let cancelled = false;
     let faceConfirmStreak = 0;
+    void loadEmotionModel().then((ok) => {
+      if (ok && !cancelled) setEngineLabel('browser-faceapi');
+    });
+    let emotionBusy = false;
 
     const drawBoxes = (boxes: FaceBox[], vw: number, vh: number) => {
       const overlay = overlayRef.current;
@@ -349,6 +354,38 @@ export function LiveCameraView({
 
       const vw = video.videoWidth;
       const vh = video.videoHeight;
+
+      // 1) Real emotion classifier (happy / sad / angry / surprised / neutral)
+      if (emotionModelReady()) {
+        if (emotionBusy) return;
+        emotionBusy = true;
+        try {
+          const found = await detectEmotions(video);
+          if (found) {
+            const boxes: FaceBox[] = found.map((f) => ({
+              x: f.x,
+              y: f.y,
+              w: f.w,
+              h: f.h,
+              label: `${f.emotion.charAt(0).toUpperCase()}${f.emotion.slice(1)} ${f.confidence}%`,
+            }));
+            drawBoxes(boxes, vw, vh);
+            // robot copies the biggest (closest) face
+            const main = [...found].sort((a, b) => b.w * b.h - a.w * a.h)[0];
+            await reportDetected(
+              found.length,
+              main ? main.emotion : null,
+              main ? main.confidence : 0,
+              'browser-faceapi',
+            );
+            return;
+          }
+        } catch {
+          // fall through to basic detectors
+        } finally {
+          emotionBusy = false;
+        }
+      }
 
       if (openCvAvailable && workCtx) {
         const sendCanvas = document.createElement('canvas');
