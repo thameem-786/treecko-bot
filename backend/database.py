@@ -11,11 +11,15 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "oled_enabled": True,
     "webcam_enabled": True,
     "dht11_enabled": True,
+    "location_weather_enabled": True,
+    "weather_location": "",
+    "weather_lat": None,
+    "weather_lon": None,
     "pir_enabled": True,
     "ultrasonic_enabled": True,
     "servo_auto_scan": True,
     "speaker_enabled": True,
-    "auto_emotion_mode": False,
+    "auto_emotion_mode": True,
     "serial_baud_rate": 115200,
     "temp_interval_sec": 5,
     "ultrasonic_threshold_cm": 35,
@@ -94,6 +98,12 @@ def get_settings() -> Dict[str, Any]:
         merged["theme"] = "dark-blue-cyan"
     if merged.get("color_mode") not in ("dark", "light"):
         merged["color_mode"] = "dark"
+    merged["location_weather_enabled"] = bool(merged.get("location_weather_enabled", True))
+    merged["weather_location"] = str(merged.get("weather_location") or "")[:100]
+    lat = merged.get("weather_lat")
+    lon = merged.get("weather_lon")
+    merged["weather_lat"] = round(float(lat), 4) if isinstance(lat, (int, float)) else None
+    merged["weather_lon"] = round(float(lon), 4) if isinstance(lon, (int, float)) else None
     return merged
 
 
@@ -107,6 +117,7 @@ def update_settings(partial: Dict[str, Any]) -> Dict[str, Any]:
             "oled_enabled",
             "webcam_enabled",
             "dht11_enabled",
+            "location_weather_enabled",
             "pir_enabled",
             "ultrasonic_enabled",
             "servo_auto_scan",
@@ -114,6 +125,10 @@ def update_settings(partial: Dict[str, Any]) -> Dict[str, Any]:
             "auto_emotion_mode",
         ):
             current[key] = bool(val)
+        elif key == "weather_location":
+            current[key] = str(val)[:100]
+        elif key in ("weather_lat", "weather_lon"):
+            current[key] = round(float(val), 4) if isinstance(val, (int, float)) else None
         elif key == "serial_baud_rate":
             current[key] = int(val)
         elif key == "temp_interval_sec":
@@ -209,3 +224,14 @@ def log_sensor_reading(
             (temperature_c, humidity_pct, distance_cm, 1 if motion_detected else 0, recorded_at),
         )
         conn.commit()
+
+
+def get_sensor_logs(limit: int = 20) -> List[Dict[str, Any]]:
+    with _get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, temperature_c, humidity_pct, distance_cm, motion_detected, recorded_at "
+            "FROM sensor_logs ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+

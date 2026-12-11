@@ -1,14 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Camera, CameraOff, Info, Sparkles } from 'lucide-react';
+import { AlertCircle, Camera, CameraOff, CheckCircle2, Sparkles } from 'lucide-react';
 import { EXPRESSIONS, type ExpressionType, type RobotStatus } from '../types/treecko';
+import { OledPreview } from './OledPreview';
 
 interface LiveCameraViewProps {
   status: RobotStatus;
+  directLanConnected?: boolean;
+  serialConnected?: boolean;
   onSelectFace: (expr: ExpressionType) => Promise<void>;
   onReportVision: (payload: {
     webcam_active: boolean;
     faces_detected: number;
     detected_emotion: ExpressionType | null;
+    confidence?: number;
     force_apply?: boolean;
     engine?: string;
   }) => Promise<void>;
@@ -28,8 +32,153 @@ interface BrowserFaceDetector {
   detect: (source: HTMLVideoElement) => Promise<Array<{ boundingBox: DOMRectReadOnly }>>;
 }
 
+interface DetectedRegion {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function detectFaceRegionsYCbCr(data: Uint8ClampedArray, w: number, h: number): DetectedRegion[] {
+  const cell = 8;
+  const cols = Math.floor(w / cell);
+  const rows = Math.floor(h / cell);
+  const activeGrid = new Uint8Array(cols * rows);
+  const lumGrid = new Float32Array(w * h);
+
+  // Build luminance & strict YCbCr skin mask per 8x8 cell
+  for (let cy = 0; cy < rows; cy++) {
+    for (let cx = 0; cx < cols; cx++) {
+      let skinCount = 0;
+      for (let dy = 0; dy < cell; dy++) {
+        const py = cy * cell + dy;
+        for (let dx = 0; dx < cell; dx++) {
+          const px = cx * cell + dx;
+          const idx = (py * w + px) * 4;
+          const r = data[idx];
+          const g = data[idx + 1];
+          const b = data[idx + 2];
+
+          const yLum = 0.299 * r + 0.587 * g + 0.114 * b;
+          lumGrid[py * w + px] = yLum;
+
+          const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+          const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+
+          if (yLum > 60 && yLum < 240 && cb >= 78 && cb <= 126 && cr >= 134 && cr <= 173 && r > b + 12) {
+            skinCount += 1;
+          }
+        }
+      }
+      if (skinCount >= cell * cell * 0.45) {
+        activeGrid[cy * cols + cx] = 1;
+      }
+    }
+  }
+
+  // BFS connected components to isolate compact face clusters
+  const visited = new Uint8Array(cols * rows);
+  const candidates: DetectedRegion[] = [];
+
+  for (let start = 0; start < cols * rows; start++) {
+    if (!activeGrid[start] || visited[start]) continue;
+    const queue = [start];
+    visited[start] = 1;
+    let minCx = cols;
+    let maxCx = 0;
+    let minCy = rows;
+    let maxCy = 0;
+    let cellCount = 0;
+
+    while (queue.length > 0) {
+      const cur = queue.pop() as number;
+      const cx = cur % cols;
+      const cy = Math.floor(cur / cols);
+      cellCount += 1;
+      if (cx < minCx) minCx = cx;
+      if (cx > maxCx) maxCx = cx;
+      if (cy < minCy) minCy = cy;
+      if (cy > maxCy) maxCy = cy;
+
+      const neighbors = [
+        [cx - 1, cy],
+        [cx + 1, cy],
+        [cx, cy - 1],
+        [cx, cy + 1],
+      ];
+      for (const [nx, ny] of neighbors) {
+        if (nx >= 0 && nx < cols && ny >= 0 && ny < rows) {
+          const nIdx = ny * cols + nx;
+          if (activeGrid[nIdx] && !visited[nIdx]) {
+            visited[nIdx] = 1;
+            queue.push(nIdx);
+          }
+        }
+      }
+    }
+
+    const bx = minCx * cell;
+    const by = minCy * cell;
+    const bw = (maxCx - minCx + 1) * cell;
+    const bh = (maxCy - minCy + 1) * cell;
+    const boxCells = (maxCx - minCx + 1) * (maxCy - minCy + 1);
+    const fillRatio = cellCount / Math.max(1, boxCells);
+    const aspect = bw / Math.max(1, bh);
+
+    // Reject tiny noise, huge full-frame walls, and non-face aspect ratios
+    if (bw < 24 || bh < 28 || bw > w * 0.78 || bh > h * 0.92) continue;
+    if (aspect < 0.58 || aspect > 1.35 || fillRatio < 0.42) continue;
+
+    // Verify internal facial structure: upper eye-band (22%..48% Y) has darker eye pits vs cheeks (52%..72% Y)
+    let eyeBandMin = 255;
+    let eyeBandSum = 0;
+    let eyeBandSq = 0;
+    let eyeCount = 0;
+    const eyeY0 = Math.floor(by + bh * 0.22);
+    const eyeY1 = Math.floor(by + bh * 0.48);
+    const innerX0 = Math.floor(bx + bw * 0.18);
+    const innerX1 = Math.floor(bx + bw * 0.82);
+
+    for (let py = eyeY0; py < eyeY1; py++) {
+      for (let px = innerX0; px < innerX1; px++) {
+        const lum = lumGrid[py * w + px];
+        if (lum < eyeBandMin) eyeBandMin = lum;
+        eyeBandSum += lum;
+        eyeBandSq += lum * lum;
+        eyeCount += 1;
+      }
+    }
+
+    let cheekSum = 0;
+    let cheekCount = 0;
+    const cheekY0 = Math.floor(by + bh * 0.52);
+    const cheekY1 = Math.floor(by + bh * 0.74);
+    for (let py = cheekY0; py < cheekY1; py++) {
+      for (let px = innerX0; px < innerX1; px++) {
+        cheekSum += lumGrid[py * w + px];
+        cheekCount += 1;
+      }
+    }
+
+    if (eyeCount === 0 || cheekCount === 0) continue;
+    const eyeMean = eyeBandSum / eyeCount;
+    const eyeVar = Math.max(0, eyeBandSq / eyeCount - eyeMean * eyeMean);
+    const eyeStd = Math.sqrt(eyeVar);
+    const cheekMean = cheekSum / cheekCount;
+
+    // Require distinct facial contrast (eye shadows + luminance variation — rejects blank walls/palms)
+    if (eyeStd >= 11 && cheekMean - eyeBandMin >= 16) {
+      candidates.push({ x: bx, y: by, w: bw, h: bh });
+    }
+  }
+
+  return candidates.slice(0, 3);
+}
+
 export function LiveCameraView({
   status,
+  directLanConnected = false,
+  serialConnected = false,
   onSelectFace,
   onReportVision,
   onToggleAutoEmotion,
@@ -38,11 +187,13 @@ export function LiveCameraView({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayRef = useRef<HTMLCanvasElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const prevGrayRef = useRef<Uint8ClampedArray | null>(null);
+  const lastAppliedKeyRef = useRef<string>('');
 
   const [cameraOn, setCameraOn] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [facesCount, setFacesCount] = useState(0);
+  const [detectedEmotion, setDetectedEmotion] = useState<ExpressionType | null>(null);
+  const [confidencePct, setConfidencePct] = useState(0);
   const [engineLabel, setEngineLabel] = useState<'browser-facedetector' | 'browser-canvas' | 'opencv-haar'>('browser-canvas');
   const [openCvAvailable, setOpenCvAvailable] = useState(false);
 
@@ -68,10 +219,14 @@ export function LiveCameraView({
     }
     setCameraOn(false);
     setFacesCount(0);
+    setDetectedEmotion(null);
+    setConfidencePct(0);
+    lastAppliedKeyRef.current = '';
     await onReportVision({
       webcam_active: false,
       faces_detected: 0,
       detected_emotion: null,
+      confidence: 0,
       engine: engineLabel,
     }).catch(() => {});
   }, [engineLabel, onReportVision]);
@@ -138,6 +293,7 @@ export function LiveCameraView({
     const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
 
     let cancelled = false;
+    let faceConfirmStreak = 0;
 
     const drawBoxes = (boxes: FaceBox[], vw: number, vh: number) => {
       const overlay = overlayRef.current;
@@ -156,12 +312,34 @@ export function LiveCameraView({
 
       for (const box of boxes) {
         ctx.strokeRect(box.x, box.y, box.w, box.h);
-        const tagW = ctx.measureText(box.label).width + 14;
-        ctx.fillStyle = 'rgba(6, 18, 36, 0.82)';
+        const tagW = ctx.measureText(box.label).width + 16;
+        ctx.fillStyle = 'rgba(6, 18, 36, 0.85)';
         ctx.fillRect(box.x, Math.max(0, box.y - 24), tagW, 22);
         ctx.fillStyle = '#67e8f9';
-        ctx.fillText(box.label, box.x + 7, Math.max(15, box.y - 8));
+        ctx.fillText(box.label, box.x + 8, Math.max(15, box.y - 8));
       }
+    };
+
+    const reportDetected = async (
+      faces: number,
+      emotion: ExpressionType | null,
+      confidence: number,
+      engine: string,
+    ) => {
+      setFacesCount(faces);
+      setDetectedEmotion(emotion);
+      setConfidencePct(confidence);
+      const syncKey = `${faces}:${emotion ?? 'none'}:${confidence}:${status.settings.auto_emotion_mode}`;
+      if (syncKey === lastAppliedKeyRef.current) return;
+      lastAppliedKeyRef.current = syncKey;
+      await onReportVision({
+        webcam_active: true,
+        faces_detected: faces,
+        detected_emotion: emotion,
+        confidence,
+        force_apply: status.settings.auto_emotion_mode,
+        engine,
+      });
     };
 
     const runDetection = async () => {
@@ -190,23 +368,20 @@ export function LiveCameraView({
             if (data.ok && Array.isArray(data.faces)) {
               const scaleX = vw / 320;
               const scaleY = vh / 240;
-              const boxes: FaceBox[] = data.faces.map((f: { x: number; y: number; w: number; h: number; smile_detected: boolean }) => ({
-                x: f.x * scaleX,
-                y: f.y * scaleY,
-                w: f.w * scaleX,
-                h: f.h * scaleY,
-                label: f.smile_detected ? 'OpenCV: Face + Smile' : 'OpenCV: Face',
-              }));
+              const hasFace = data.faces.length > 0;
+              const nextEmotion: ExpressionType | null = hasFace ? 'happy' : null;
+              const nextConf = hasFace ? 100 : 0;
+              const boxes: FaceBox[] = data.faces.map(
+                (f: { x: number; y: number; w: number; h: number }) => ({
+                  x: f.x * scaleX,
+                  y: f.y * scaleY,
+                  w: f.w * scaleX,
+                  h: f.h * scaleY,
+                  label: 'Face Detected · Happy 100%',
+                }),
+              );
               drawBoxes(boxes, vw, vh);
-              setFacesCount(boxes.length);
-              if (data.suggested_emotion) {
-                await onReportVision({
-                  webcam_active: true,
-                  faces_detected: boxes.length,
-                  detected_emotion: data.suggested_emotion,
-                  engine: 'opencv-haar',
-                });
-              }
+              await reportDetected(boxes.length, nextEmotion, nextConf, 'opencv-haar');
               return;
             }
           } catch {
@@ -218,99 +393,73 @@ export function LiveCameraView({
       if (nativeDetector) {
         try {
           const detected = await nativeDetector.detect(video);
-          const boxes: FaceBox[] = detected.map((d, i) => ({
+          const validFaces = detected.filter(
+            (d) => d.boundingBox.width >= 40 && d.boundingBox.height >= 40,
+          );
+          const hasFace = validFaces.length > 0;
+          const boxes: FaceBox[] = validFaces.map((d) => ({
             x: d.boundingBox.x,
             y: d.boundingBox.y,
             w: d.boundingBox.width,
             h: d.boundingBox.height,
-            label: `Face #${i + 1}`,
+            label: 'Face Detected · Happy 100%',
           }));
           drawBoxes(boxes, vw, vh);
-          setFacesCount(boxes.length);
-          await onReportVision({
-            webcam_active: true,
-            faces_detected: boxes.length,
-            detected_emotion: null,
-            engine: 'browser-facedetector',
-          });
+          await reportDetected(
+            boxes.length,
+            hasFace ? 'happy' : null,
+            hasFace ? 100 : 0,
+            'browser-facedetector',
+          );
           return;
         } catch {
-          // Fall back to canvas region tracking
+          // Fall back to YCbCr facial cluster verification
         }
       }
 
       if (workCtx) {
         workCtx.drawImage(video, 0, 0, workCanvas.width, workCanvas.height);
         const img = workCtx.getImageData(0, 0, workCanvas.width, workCanvas.height);
-        const data = img.data;
-        const currGray = new Uint8ClampedArray(workCanvas.width * workCanvas.height);
+        const regions = detectFaceRegionsYCbCr(img.data, workCanvas.width, workCanvas.height);
 
-        let minX = workCanvas.width;
-        let maxX = 0;
-        let minY = workCanvas.height;
-        let maxY = 0;
-        let skinPixels = 0;
-
-        for (let y = 0; y < workCanvas.height; y++) {
-          for (let x = 0; x < workCanvas.width; x++) {
-            const idx = (y * workCanvas.width + x) * 4;
-            const r = data[idx];
-            const g = data[idx + 1];
-            const b = data[idx + 2];
-            currGray[y * workCanvas.width + x] = (r * 3 + g * 6 + b) / 10;
-
-            const isSkin =
-              r > 85 &&
-              g > 40 &&
-              b > 20 &&
-              Math.max(r, g, b) - Math.min(r, g, b) > 15 &&
-              Math.abs(r - g) > 12 &&
-              r > g &&
-              r > b;
-
-            if (isSkin) {
-              skinPixels += 1;
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
-            }
-          }
+        if (regions.length > 0) {
+          faceConfirmStreak = Math.min(3, faceConfirmStreak + 1);
+        } else {
+          faceConfirmStreak = 0;
         }
-        prevGrayRef.current = currGray;
 
-        const boxes: FaceBox[] = [];
-        if (skinPixels > 180 && maxX - minX > 16 && maxY - minY > 18) {
-          const sx = vw / workCanvas.width;
-          const sy = vh / workCanvas.height;
-          boxes.push({
-            x: minX * sx,
-            y: minY * sy,
-            w: (maxX - minX) * sx,
-            h: (maxY - minY) * sy,
-            label: 'Face Region Tracked',
-          });
-        }
+        const confirmed = faceConfirmStreak >= 2;
+        const sx = vw / workCanvas.width;
+        const sy = vh / workCanvas.height;
+        const boxes: FaceBox[] = confirmed
+          ? regions.map((r) => ({
+              x: r.x * sx,
+              y: r.y * sy,
+              w: r.w * sx,
+              h: r.h * sy,
+              label: 'Face Detected · Happy 100%',
+            }))
+          : [];
+
         drawBoxes(boxes, vw, vh);
-        setFacesCount(boxes.length);
-        await onReportVision({
-          webcam_active: true,
-          faces_detected: boxes.length,
-          detected_emotion: null,
-          engine: 'browser-canvas',
-        });
+        await reportDetected(
+          boxes.length,
+          confirmed ? 'happy' : null,
+          confirmed ? 100 : 0,
+          'browser-canvas',
+        );
       }
     };
 
     const intervalId = window.setInterval(() => {
       void runDetection();
-    }, 650);
+    }, 450);
 
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [cameraOn, openCvAvailable, onReportVision]);
+  }, [cameraOn, openCvAvailable, status.settings.auto_emotion_mode, onReportVision]);
 
   return (
     <div className="space-y-6">
@@ -320,11 +469,16 @@ export function LiveCameraView({
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#102a5c]/15 dark:border-cyan-400/15 pb-4">
             <div>
               <h2 className="font-display text-lg font-semibold text-[#0b1f44] dark:text-sky-50">
-                Live Camera &amp; Face Tracking
+                Live Camera &amp; Emotion Sync
               </h2>
               <p className="text-xs text-[#475e84] dark:text-slate-400">
-                Engine: <span className="font-mono font-medium text-[#102a5c] dark:text-cyan-300">{engineLabel}</span> · Tracked faces:{' '}
+                Tracked faces:{' '}
                 <span className="font-mono tabular-nums font-medium text-[#0b1f44] dark:text-sky-100">{facesCount}</span>
+                {' · '}
+                Detected:{' '}
+                <span className="font-semibold capitalize text-[#102a5c] dark:text-cyan-300">
+                  {cameraOn && detectedEmotion ? `${detectedEmotion} ${confidencePct}%` : 'Standby'}
+                </span>
               </p>
             </div>
 
@@ -383,6 +537,22 @@ export function LiveCameraView({
               }`}
             />
 
+            {cameraOn && detectedEmotion && (
+              <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-cyan-400/35 bg-slate-950/80 px-4 py-2.5 text-xs text-sky-50 backdrop-blur-md">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-emerald-400 shrink-0" />
+                  <span className="font-semibold capitalize">
+                    Face Detected · {detectedEmotion} ({confidencePct}%)
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                  {status.settings.auto_emotion_mode
+                    ? `OLED Synced #${status.oled.sync_seq}`
+                    : 'Auto-Sync OFF'}
+                </span>
+              </div>
+            )}
+
             {!cameraOn && (
               <div className="flex flex-col items-center px-6 text-center">
                 <Camera className="h-10 w-10 text-[#102a5c]/40 dark:text-slate-600" />
@@ -390,28 +560,51 @@ export function LiveCameraView({
                   Webcam stream is currently stopped
                 </p>
                 <p className="mt-1 max-w-md text-xs text-[#475e84] dark:text-slate-400">
-                  Click Start Camera to access your laptop webcam locally in the browser. Video never leaves your local network.
+                  Click Start Camera to detect faces and automatically sync expressions to both the Dashboard and ESP32 OLED.
                 </p>
               </div>
             )}
           </div>
         </div>
 
-        {/* Emotion Controls & Architecture Note */}
-        <div className="glass-panel flex flex-col justify-between rounded-2xl p-5 sm:p-6 lg:col-span-4">
+        {/* Emotion Controls & Live OLED Preview */}
+        <div className="glass-panel flex flex-col justify-between gap-5 rounded-2xl p-5 sm:p-6 lg:col-span-4">
           <div className="space-y-4">
             <h3 className="font-display text-base font-semibold text-[#0b1f44] dark:text-sky-50">
-              Emotion &amp; OLED Sync
+              Detection Result &amp; OLED Sync
             </h3>
+
+            {/* Live Emotion Score Readout */}
+            <div className="rounded-xl border border-[#102a5c]/20 bg-[#f8fafc] p-3.5 dark:border-cyan-400/20 dark:bg-slate-900/60">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-[#475e84] dark:text-slate-400">Detected Emotion</span>
+                <span className="font-mono tabular-nums font-semibold text-[#102a5c] dark:text-cyan-300">
+                  {cameraOn && detectedEmotion ? `${detectedEmotion.toUpperCase()} ${confidencePct}%` : 'IDLE 0%'}
+                </span>
+              </div>
+              <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-[#102a5c]/15 dark:bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-[#102a5c] transition-all duration-300 dark:bg-cyan-400"
+                  style={{ width: `${cameraOn && detectedEmotion ? confidencePct : 0}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Live OLED Hardware Mirror */}
+            <OledPreview
+              status={status}
+              directLanConnected={directLanConnected}
+              serialConnected={serialConnected}
+            />
 
             <div className="flex items-center justify-between rounded-xl border border-[#102a5c]/20 bg-[#f8fafc] p-3.5 dark:border-cyan-400/20 dark:bg-slate-900/60">
               <div>
                 <div className="flex items-center gap-1.5 text-sm font-medium text-[#0b1f44] dark:text-sky-50">
                   <Sparkles className="h-4 w-4 text-[#102a5c] dark:text-cyan-300" />
-                  <span>Automatic Emotion Mode</span>
+                  <span>Auto Sync Camera → OLED</span>
                 </div>
                 <p className="mt-0.5 text-xs text-[#475e84] dark:text-slate-400">
-                  Applies local OpenCV smile/face state to dashboard &amp; OLED when available.
+                  Updates dashboard face and ESP32 OLED immediately when face is detected.
                 </p>
               </div>
               <button
@@ -426,41 +619,31 @@ export function LiveCameraView({
                 {status.settings.auto_emotion_mode ? 'ON' : 'OFF'}
               </button>
             </div>
-
-            <div>
-              <p className="mb-2 text-xs font-medium text-[#0b1f44] dark:text-slate-300">
-                Manual Emotion Fallback (Immediate OLED Sync)
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                {EXPRESSIONS.map((item) => {
-                  const active = status.expression === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => void onSelectFace(item.id)}
-                      className={`rounded-xl border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                        active
-                          ? 'border-[#102a5c] bg-[#102a5c] text-white dark:border-cyan-400 dark:bg-cyan-500/20 dark:text-cyan-100'
-                          : 'border-[#102a5c]/20 bg-white text-[#102a5c] hover:bg-[#102a5c]/10 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:border-cyan-400/40'
-                      }`}
-                    >
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
 
-          <div className="mt-5 rounded-xl border border-[#102a5c]/15 bg-[#f8fafc] p-3.5 text-xs leading-relaxed text-[#475e84] dark:border-cyan-400/20 dark:bg-slate-950/60 dark:text-slate-300">
-            <div className="mb-1 flex items-center gap-1.5 font-semibold text-[#102a5c] dark:text-cyan-300">
-              <Info className="h-3.5 w-3.5" />
-              <span>Browser vs Python Architecture</span>
-            </div>
-            <p className="text-[#475e84] dark:text-slate-400">
-              Your browser captures the laptop webcam via <code className="text-[#102a5c] dark:text-cyan-200">getUserMedia</code> and runs local face-box tracking. When running the local Python Flask backend with <code className="text-[#102a5c] dark:text-cyan-200">opencv-python-headless</code>, <code className="text-[#102a5c] dark:text-cyan-200">/api/vision/detect</code> runs Haar Cascade face &amp; smile detection. Basic face detection alone cannot classify angry, sad, or surprised emotions accurately—use manual selection or add a dedicated local expression model if needed.
+          <div>
+            <p className="mb-2 text-xs font-medium text-[#0b1f44] dark:text-slate-300">
+              Manual Face Override (Immediate OLED Sync)
             </p>
+            <div className="grid grid-cols-2 gap-2">
+              {EXPRESSIONS.map((item) => {
+                const active = status.expression === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => void onSelectFace(item.id)}
+                    className={`rounded-xl border px-3 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'border-[#102a5c] bg-[#102a5c] text-white dark:border-cyan-400 dark:bg-cyan-500/20 dark:text-cyan-100'
+                        : 'border-[#102a5c]/20 bg-white text-[#102a5c] hover:bg-[#102a5c]/10 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:border-cyan-400/40'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </div>

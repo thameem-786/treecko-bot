@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Moon, RotateCcw, Save, Sliders, Sun } from 'lucide-react';
+import { Check, Copy, LocateFixed, MapPin, Moon, RotateCcw, Save, Sliders, Sun } from 'lucide-react';
 import type { ColorMode, RobotSettings, RobotStatus, ThemeId } from '../types/treecko';
 
 interface SettingsViewProps {
@@ -7,6 +7,7 @@ interface SettingsViewProps {
   onSaveSettings: (partial: Partial<RobotSettings>) => Promise<void>;
   onResetSettings: () => Promise<void>;
   onServoCommand: (payload: { action?: 'set' | 'center'; head_angle?: number; bottom_angle?: number }) => Promise<void>;
+  onFetchWeather: (payload: { location?: string; lat?: number; lon?: number }) => Promise<void>;
 }
 
 const BAUD_OPTIONS = [9600, 19200, 38400, 57600, 115200, 230400];
@@ -16,11 +17,14 @@ export function SettingsView({
   onSaveSettings,
   onResetSettings,
   onServoCommand,
+  onFetchWeather,
 }: SettingsViewProps) {
   const [form, setForm] = useState<RobotSettings>(status.settings);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [copiedSnippet, setCopiedSnippet] = useState(false);
+  const [fetchingWeather, setFetchingWeather] = useState(false);
+  const [weatherMsg, setWeatherMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(status.settings);
@@ -56,12 +60,13 @@ String BACKEND_URL        = "${form.backend_url}";`;
   const toggleItems: { key: keyof RobotSettings; label: string; desc: string }[] = [
     { key: 'oled_enabled', label: 'OLED Display', desc: 'Enable SSD1306 128x64 I2C rendering on ESP32.' },
     { key: 'webcam_enabled', label: 'Webcam Module', desc: 'Allow browser webcam stream in Live Camera tab.' },
-    { key: 'dht11_enabled', label: 'DHT11 Sensor', desc: 'Read & display room temperature and humidity.' },
+    { key: 'dht11_enabled', label: 'DHT11 Sensor', desc: 'Read room temperature & humidity from ESP32 GPIO 4.' },
+    { key: 'location_weather_enabled', label: 'Location Weather (T & H)', desc: 'Fetch city/GPS temp & humidity on Dashboard. OLED always shows T & H.' },
     { key: 'pir_enabled', label: 'PIR Motion Sensor', desc: 'Trigger 2-second greeting when motion is detected.' },
     { key: 'ultrasonic_enabled', label: 'HC-SR04 Ultrasonic', desc: 'Trigger greeting when object enters threshold distance.' },
     { key: 'servo_auto_scan', label: 'Head Servo 30s Auto Scan', desc: 'Rotate head +/-30° every 30s and return to center.' },
     { key: 'speaker_enabled', label: 'Spoken Assistant (TTS)', desc: 'Speak Treecko Assistant replies via Speech Synthesis.' },
-    { key: 'auto_emotion_mode', label: 'Auto Emotion Mode', desc: 'Sync webcam detected state directly to dashboard & OLED.' },
+    { key: 'auto_emotion_mode', label: 'Auto Emotion Mode', desc: 'Sync webcam detected face (Happy 100%) to dashboard & OLED.' },
   ];
 
   return (
@@ -186,6 +191,82 @@ String BACKEND_URL        = "${form.backend_url}";`;
                 </div>
               );
             })}
+          </div>
+          <div className="mt-4 rounded-xl border border-[#102a5c]/15 bg-[#f8fafc] p-4 dark:border-cyan-400/15 dark:bg-slate-900/55">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-[#0b1f44] dark:text-sky-50">
+                <MapPin className="h-4 w-4 text-[#102a5c] dark:text-cyan-300" />
+                <span>Location Ambient Weather</span>
+              </div>
+              <span className="font-mono text-xs text-[#475e84] dark:text-slate-400 tabular-nums">
+                {status.weather?.temperature_c != null && status.weather?.humidity_pct != null
+                  ? `${status.weather.location_name || 'Saved'}: ${status.weather.temperature_c.toFixed(1)}°C · ${status.weather.humidity_pct.toFixed(0)}%`
+                  : 'No location fetched yet'}
+              </span>
+            </div>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <input
+                type="text"
+                value={form.weather_location}
+                onChange={(e) => setForm({ ...form, weather_location: e.target.value })}
+                placeholder="City / Town (e.g. Chennai, Bangalore)"
+                className="h-9 flex-1 min-w-[180px] rounded-xl border border-[#102a5c]/20 bg-white px-3 text-xs text-[#0b1f44] focus:border-[#102a5c] focus:outline-none dark:border-cyan-400/20 dark:bg-slate-950/75 dark:text-sky-50"
+              />
+              <button
+                type="button"
+                disabled={fetchingWeather}
+                onClick={async () => {
+                  setFetchingWeather(true);
+                  setWeatherMsg(null);
+                  try {
+                    await onFetchWeather({ location: form.weather_location });
+                    setWeatherMsg('Location weather updated & synced to OLED.');
+                  } catch (err) {
+                    setWeatherMsg(err instanceof Error ? err.message : 'Unable to fetch location.');
+                  } finally {
+                    setFetchingWeather(false);
+                  }
+                }}
+                className="h-9 rounded-xl bg-[#102a5c] px-3.5 text-xs font-semibold text-white hover:bg-[#163a7d] dark:bg-cyan-500 dark:text-slate-950 whitespace-nowrap shrink-0"
+              >
+                {fetchingWeather ? 'Fetching...' : 'Fetch City'}
+              </button>
+              <button
+                type="button"
+                disabled={fetchingWeather}
+                onClick={() => {
+                  if (!navigator.geolocation) {
+                    setWeatherMsg('Geolocation not supported in this browser.');
+                    return;
+                  }
+                  setFetchingWeather(true);
+                  setWeatherMsg(null);
+                  navigator.geolocation.getCurrentPosition(
+                    (pos) => {
+                      void onFetchWeather({
+                        lat: Number(pos.coords.latitude.toFixed(4)),
+                        lon: Number(pos.coords.longitude.toFixed(4)),
+                      })
+                        .then(() => setWeatherMsg('GPS location synced to Dashboard & OLED.'))
+                        .catch((err) => setWeatherMsg(err instanceof Error ? err.message : 'GPS fetch failed.'))
+                        .finally(() => setFetchingWeather(false));
+                    },
+                    (geoErr) => {
+                      setFetchingWeather(false);
+                      setWeatherMsg(`GPS error: ${geoErr.message}`);
+                    },
+                    { timeout: 6000 },
+                  );
+                }}
+                className="flex h-9 items-center gap-1.5 rounded-xl border border-[#102a5c]/20 bg-white px-3 text-xs font-medium text-[#102a5c] hover:bg-[#102a5c]/10 dark:border-cyan-400/25 dark:bg-slate-950/75 dark:text-cyan-200 whitespace-nowrap shrink-0"
+              >
+                <LocateFixed className="h-3.5 w-3.5" />
+                <span>Use GPS</span>
+              </button>
+            </div>
+            {weatherMsg && (
+              <p className="mt-2 text-xs text-[#102a5c] dark:text-cyan-300">{weatherMsg}</p>
+            )}
           </div>
         </div>
       </div>

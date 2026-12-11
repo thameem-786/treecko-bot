@@ -1,14 +1,12 @@
 import base64
-import io
 import os
-import zipfile
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, request, send_file, send_from_directory
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from chatbot import generate_chatbot_reply
-from database import add_chat_message, clear_chat_history, get_chat_history, get_settings, init_database
+from database import add_chat_message, clear_chat_history, get_chat_history, get_sensor_logs, get_settings, init_database
 from robot_manager import VALID_EXPRESSIONS, RobotManager
 
 # Optional local OpenCV face + smile cascade detection (no cloud APIs)
@@ -170,6 +168,24 @@ def reset_settings_endpoint():
     return jsonify({"ok": True, "settings": status["settings"], "status": status})
 
 
+@app.route("/api/sensors/history", methods=["GET"])
+def sensor_history_endpoint():
+    return jsonify({"logs": get_sensor_logs(20)})
+
+
+@app.route("/api/weather/fetch", methods=["POST"])
+def weather_fetch_endpoint():
+    data = request.get_json(silent=True) or {}
+    location = data.get("location") if isinstance(data.get("location"), str) else None
+    lat = float(data["lat"]) if isinstance(data.get("lat"), (int, float)) else None
+    lon = float(data["lon"]) if isinstance(data.get("lon"), (int, float)) else None
+    try:
+        status = robot.fetch_weather(location=location, lat=lat, lon=lon)
+        return jsonify({"ok": True, "weather": status["weather"], "status": status})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "status": robot.get_status()}), 400
+
+
 @app.route("/api/emotion", methods=["POST"])
 def emotion_endpoint():
     data = request.get_json(silent=True) or {}
@@ -180,10 +196,11 @@ def emotion_endpoint():
         detected_emotion = detected_emotion.strip().lower()
     else:
         detected_emotion = None
+    confidence = int(data.get("confidence") or 100)
     force_apply = bool(data.get("force_apply", False))
     engine = str(data.get("engine") or "browser-canvas")
     status = robot.record_webcam_emotion(
-        webcam_active, faces_detected, detected_emotion, force_apply, engine
+        webcam_active, faces_detected, detected_emotion, force_apply, engine, confidence
     )
     return jsonify({"ok": True, "status": status})
 
@@ -217,18 +234,15 @@ def vision_detect():
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         faces_rect = _FACE_CASCADE.detectMultiScale(
-            gray, scaleFactor=1.15, minNeighbors=5, minSize=(48, 48)
+            gray, scaleFactor=1.15, minNeighbors=6, minSize=(54, 54)
         )
         faces = []
-        detected_smile = False
         for (x, y, w, h) in faces_rect:
             roi_gray = gray[y : y + h, x : x + w]
             smiles = _SMILE_CASCADE.detectMultiScale(
-                roi_gray, scaleFactor=1.7, minNeighbors=22, minSize=(25, 25)
+                roi_gray, scaleFactor=1.7, minNeighbors=20, minSize=(22, 22)
             )
             has_smile = len(smiles) > 0
-            if has_smile:
-                detected_smile = True
             faces.append(
                 {
                     "x": int(x),
@@ -239,9 +253,9 @@ def vision_detect():
                 }
             )
 
-        suggested = "happy" if detected_smile else ("neutral" if faces else None)
+        suggested = "happy" if len(faces) > 0 else None
         status = robot.record_webcam_emotion(
-            True, len(faces), suggested, False, "opencv-haar"
+            True, len(faces), suggested, False, "opencv-haar", 100 if len(faces) > 0 else 0
         )
         return jsonify(
             {
@@ -255,58 +269,6 @@ def vision_detect():
         )
     except Exception as exc:
         return jsonify({"error": f"OpenCV processing error: {exc}"}), 500
-
-
-@app.route("/api/download-zip", methods=["GET"])
-def download_project_zip():
-    """Bundle all clean project source, backend, firmware, and deploy files as a zip."""
-    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    exclude_dirs = {"node_modules", "dist", ".git", ".aistudio", "__pycache__", "venv", ".venv"}
-    exclude_files = {"treecko.db", "bun.lock"}
-    include_top = {"src", "backend", "server", "esp32", "arduino_uno"}
-    top_files = {
-        ".env.example",
-        ".gitignore",
-        "README.md",
-        "index.html",
-        "metadata.json",
-        "package.json",
-        "render.yaml",
-        "server.ts",
-        "tsconfig.json",
-        "vite.config.ts",
-    }
-
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for fname in sorted(top_files):
-            fpath = os.path.join(project_root, fname)
-            if os.path.isfile(fpath):
-                zf.write(fpath, os.path.join("treecko-bot", fname))
-        for dname in sorted(include_top):
-            dpath = os.path.join(project_root, dname)
-            if not os.path.isdir(dpath):
-                continue
-            for cur, dirs, files in os.walk(dpath):
-                dirs[:] = [
-                    d
-                    for d in sorted(dirs)
-                    if d not in exclude_dirs and not (dname == "backend" and d == "static")
-                ]
-                for f in sorted(files):
-                    if f in exclude_files or f.endswith((".pyc", ".zip", ".db")):
-                        continue
-                    full = os.path.join(cur, f)
-                    rel = os.path.relpath(full, project_root)
-                    zf.write(full, os.path.join("treecko-bot", rel))
-
-    buf.seek(0)
-    return send_file(
-        buf,
-        mimetype="application/zip",
-        as_attachment=True,
-        download_name="treecko-bot-full.zip",
-    )
 
 
 @app.route("/", defaults={"path": ""})

@@ -9,11 +9,15 @@ export const DEFAULT_SETTINGS: RobotSettings = {
   oled_enabled: true,
   webcam_enabled: true,
   dht11_enabled: true,
+  location_weather_enabled: true,
+  weather_location: '',
+  weather_lat: null,
+  weather_lon: null,
   pir_enabled: true,
   ultrasonic_enabled: true,
   servo_auto_scan: true,
   speaker_enabled: true,
-  auto_emotion_mode: false,
+  auto_emotion_mode: true,
   serial_baud_rate: 115200,
   temp_interval_sec: 5,
   ultrasonic_threshold_cm: 35,
@@ -76,6 +80,10 @@ export function getSettings(): RobotSettings {
     oled_enabled: Boolean(merged.oled_enabled),
     webcam_enabled: Boolean(merged.webcam_enabled),
     dht11_enabled: Boolean(merged.dht11_enabled),
+    location_weather_enabled: merged.location_weather_enabled !== false,
+    weather_location: String(merged.weather_location ?? DEFAULT_SETTINGS.weather_location),
+    weather_lat: typeof merged.weather_lat === 'number' && Number.isFinite(merged.weather_lat) ? merged.weather_lat : null,
+    weather_lon: typeof merged.weather_lon === 'number' && Number.isFinite(merged.weather_lon) ? merged.weather_lon : null,
     pir_enabled: Boolean(merged.pir_enabled),
     ultrasonic_enabled: Boolean(merged.ultrasonic_enabled),
     servo_auto_scan: Boolean(merged.servo_auto_scan),
@@ -107,6 +115,24 @@ export function updateSettings(partial: Partial<RobotSettings>): RobotSettings {
   if (partial.oled_enabled !== undefined) next.oled_enabled = Boolean(partial.oled_enabled);
   if (partial.webcam_enabled !== undefined) next.webcam_enabled = Boolean(partial.webcam_enabled);
   if (partial.dht11_enabled !== undefined) next.dht11_enabled = Boolean(partial.dht11_enabled);
+  if (partial.location_weather_enabled !== undefined) {
+    next.location_weather_enabled = Boolean(partial.location_weather_enabled);
+  }
+  if (partial.weather_location !== undefined) {
+    next.weather_location = String(partial.weather_location).slice(0, 100);
+  }
+  if (partial.weather_lat !== undefined) {
+    next.weather_lat =
+      typeof partial.weather_lat === 'number' && Number.isFinite(partial.weather_lat)
+        ? Number(partial.weather_lat.toFixed(4))
+        : null;
+  }
+  if (partial.weather_lon !== undefined) {
+    next.weather_lon =
+      typeof partial.weather_lon === 'number' && Number.isFinite(partial.weather_lon)
+        ? Number(partial.weather_lon.toFixed(4))
+        : null;
+  }
   if (partial.pir_enabled !== undefined) next.pir_enabled = Boolean(partial.pir_enabled);
   if (partial.ultrasonic_enabled !== undefined) next.ultrasonic_enabled = Boolean(partial.ultrasonic_enabled);
   if (partial.servo_auto_scan !== undefined) next.servo_auto_scan = Boolean(partial.servo_auto_scan);
@@ -197,3 +223,27 @@ export function logSensorReading(
     'INSERT INTO sensor_logs (temperature_c, humidity_pct, distance_cm, motion_detected, recorded_at) VALUES (?, ?, ?, ?, ?)',
   ).run(temperatureC, humidityPct, distanceCm, motionDetected ? 1 : 0, new Date().toISOString());
 }
+
+export function getSensorLogs(limit = 20): {
+  id: number;
+  temperature_c: number | null;
+  humidity_pct: number | null;
+  distance_cm: number | null;
+  motion_detected: number;
+  recorded_at: string;
+}[] {
+  const rows = db
+    .prepare(
+      'SELECT id, temperature_c, humidity_pct, distance_cm, motion_detected, recorded_at FROM sensor_logs ORDER BY id DESC LIMIT ?',
+    )
+    .all(limit) as unknown as {
+    id: number;
+    temperature_c: number | null;
+    humidity_pct: number | null;
+    distance_cm: number | null;
+    motion_detected: number;
+    recorded_at: string;
+  }[];
+  return rows;
+}
+

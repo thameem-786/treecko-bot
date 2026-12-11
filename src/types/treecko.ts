@@ -67,6 +67,10 @@ export interface RobotSettings {
   oled_enabled: boolean;
   webcam_enabled: boolean;
   dht11_enabled: boolean;
+  location_weather_enabled: boolean;
+  weather_location: string;
+  weather_lat: number | null;
+  weather_lon: number | null;
   pir_enabled: boolean;
   ultrasonic_enabled: boolean;
   servo_auto_scan: boolean;
@@ -99,6 +103,17 @@ export interface RobotStatus {
     distance_cm: number | null;
     motion_detected: boolean;
     last_sensor_at: string | null;
+  };
+  weather: {
+    enabled: boolean;
+    location_name: string | null;
+    latitude: number | null;
+    longitude: number | null;
+    temperature_c: number | null;
+    humidity_pct: number | null;
+    fetched_at: string | null;
+    source: 'open-meteo' | 'none';
+    error: string | null;
   };
   servos: {
     head_angle: number;
@@ -140,10 +155,20 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface SensorLogEntry {
+  id: number;
+  temperature_c: number | null;
+  humidity_pct: number | null;
+  distance_cm: number | null;
+  motion_detected: number;
+  recorded_at: string;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'face-studio'
   | 'live-camera'
   | 'serial-monitor'
   | 'settings'
-  | 'hardware-guide';
+  | 'hardware-guide'
+  | 'user-manual';

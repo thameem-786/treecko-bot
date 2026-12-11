@@ -56,8 +56,8 @@ export function TreeckoCharacter({
     };
   }, [autoBlink, expression, animationSpeed]);
 
-  const headYaw = Math.max(-22, Math.min(22, (headAngle - headCenter) * 0.42));
-  const baseTilt = Math.max(-14, Math.min(14, (bottomAngle - bottomCenter) * 0.25));
+  const headYaw = Math.max(-38, Math.min(38, (headAngle - headCenter) * 0.65));
+  const baseTurn = Math.max(-32, Math.min(32, (bottomAngle - bottomCenter) * 0.55));
   const dur = (base: number) => Math.max(0.18, base / animationSpeed);
 
   const glowColor =
@@ -99,11 +99,13 @@ export function TreeckoCharacter({
       <motion.div
         animate={{
           y: expression === 'happy' ? [0, -8, 0] : expression === 'sleepy' ? [0, 3, 0] : [0, -4, 0],
-          rotate: baseTilt,
+          rotate: baseTurn * 0.35,
+          x: baseTurn * 0.45,
         }}
         transition={{
           y: { duration: dur(expression === 'happy' ? 1.4 : 3.2), repeat: Infinity, ease: 'easeInOut' },
-          rotate: { type: 'spring', stiffness: 140, damping: 16 },
+          rotate: { type: 'spring', stiffness: 200, damping: 18 },
+          x: { type: 'spring', stiffness: 200, damping: 18 },
         }}
         className={`relative ${containerSize}`}
       >
@@ -125,7 +127,13 @@ export function TreeckoCharacter({
 
           {/* Base Pedestal (Bottom Servo) */}
           <ellipse cx="120" cy="212" rx="54" ry="12" fill="#071528" stroke="#38bdf8" strokeOpacity="0.35" strokeWidth="1.5" />
-          <rect x="86" y="192" width="68" height="18" rx="9" fill="#0f2942" stroke="#38bdf8" strokeOpacity="0.45" strokeWidth="1.5" />
+          <motion.g
+            animate={{ x: baseTurn * 0.35 }}
+            transition={{ type: 'spring', stiffness: 220, damping: 18 }}
+          >
+            <rect x="86" y="192" width="68" height="18" rx="9" fill="#0f2942" stroke="#38bdf8" strokeOpacity="0.45" strokeWidth="1.5" />
+            <circle cx={120 + baseTurn * 0.55} cy="201" r="3" fill="#22d3ee" />
+          </motion.g>
 
           {/* Torso */}
           <rect x="78" y="156" width="84" height="40" rx="18" fill="url(#tbBodyGrad)" stroke="#38bdf8" strokeOpacity="0.4" strokeWidth="2" />
@@ -134,8 +142,8 @@ export function TreeckoCharacter({
 
           {/* Articulated Head Group (Head Servo Pan) */}
           <motion.g
-            animate={{ x: headYaw * 0.45, rotate: headYaw * 0.28 }}
-            transition={{ type: 'spring', stiffness: 160, damping: 18 }}
+            animate={{ x: headYaw * 0.65, rotate: headYaw * 0.36 }}
+            transition={{ type: 'spring', stiffness: 220, damping: 18 }}
             style={{ originX: '120px', originY: '140px' }}
           >
             {/* Treecko Leaf Crest */}

@@ -9,6 +9,7 @@ import {
   addChatMessage,
   clearChatHistory,
   getChatHistory,
+  getSensorLogs,
   getSettings,
   initDatabase,
   logSensorReading,
@@ -51,6 +52,17 @@ const state: RobotStatus = {
     distance_cm: null,
     motion_detected: false,
     last_sensor_at: null,
+  },
+  weather: {
+    enabled: initialSettings.location_weather_enabled,
+    location_name: initialSettings.weather_location || null,
+    latitude: initialSettings.weather_lat,
+    longitude: initialSettings.weather_lon,
+    temperature_c: null,
+    humidity_pct: null,
+    fetched_at: null,
+    source: 'none',
+    error: null,
   },
   servos: {
     head_angle: initialSettings.head_center_angle,
@@ -108,12 +120,30 @@ function refreshTransientState(): RobotStatus {
   state.settings = getSettings();
   state.oled.enabled = state.settings.oled_enabled;
   state.servos.auto_scan_active = state.settings.servo_auto_scan;
+  state.weather.enabled = state.settings.location_weather_enabled;
   state.server_time = new Date().toISOString();
   return state;
 }
 
 function buildEsp32CommandPayload() {
   refreshTransientState();
+  const useDht = state.settings.dht11_enabled && state.sensors.dht_valid && state.sensors.temperature_c !== null;
+  const useWeather =
+    !useDht &&
+    state.settings.location_weather_enabled &&
+    state.weather.temperature_c !== null &&
+    state.weather.humidity_pct !== null;
+  const ambientTemp = useDht
+    ? state.sensors.temperature_c
+    : useWeather
+    ? state.weather.temperature_c
+    : state.sensors.temperature_c ?? state.weather.temperature_c;
+  const ambientHum = useDht
+    ? state.sensors.humidity_pct
+    : useWeather
+    ? state.weather.humidity_pct
+    : state.sensors.humidity_pct ?? state.weather.humidity_pct;
+
   return {
     ok: true,
     desired_face: state.expression,
@@ -134,7 +164,109 @@ function buildEsp32CommandPayload() {
     ultrasonic_threshold_cm: state.settings.ultrasonic_threshold_cm,
     temp_interval_sec: state.settings.temp_interval_sec,
     animation_speed: state.settings.animation_speed,
+    ambient_temp: ambientTemp,
+    ambient_hum: ambientHum,
+    ambient_valid: ambientTemp !== null && ambientHum !== null,
   };
+}
+
+async function fetchOpenMeteoWeather(opts: {
+  location?: string;
+  lat?: number;
+  lon?: number;
+}): Promise<RobotStatus['weather']> {
+  const settings = getSettings();
+  let lat = typeof opts.lat === 'number' && Number.isFinite(opts.lat) ? opts.lat : settings.weather_lat;
+  let lon = typeof opts.lon === 'number' && Number.isFinite(opts.lon) ? opts.lon : settings.weather_lon;
+  let resolvedName = (opts.location ?? settings.weather_location ?? '').trim();
+
+  if (opts.location && opts.location.trim()) {
+    const q = encodeURIComponent(opts.location.trim());
+    const geoRes = await fetch(
+      `https://geocoding-api.open-meteo.com/v1/search?name=${q}&count=1&language=en&format=json`,
+      { signal: AbortSignal.timeout(5000) },
+    );
+    if (!geoRes.ok) {
+      throw new Error(`Location lookup failed (${geoRes.status})`);
+    }
+    const geoJson = (await geoRes.json()) as {
+      results?: Array<{ name: string; country?: string; admin1?: string; latitude: number; longitude: number }>;
+    };
+    const match = geoJson.results?.[0];
+    if (!match) {
+      throw new Error(`Location '${opts.location.trim()}' was not found.`);
+    }
+    lat = Number(match.latitude.toFixed(4));
+    lon = Number(match.longitude.toFixed(4));
+    resolvedName = [match.name, match.admin1, match.country].filter(Boolean).slice(0, 2).join(', ');
+  } else if (lat !== null && lon !== null && !resolvedName) {
+    try {
+      const revRes = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`,
+        {
+          headers: { 'User-Agent': 'TreeckoBot/1.0' },
+          signal: AbortSignal.timeout(3500),
+        },
+      );
+      if (revRes.ok) {
+        const revJson = (await revRes.json()) as {
+          address?: { city?: string; town?: string; village?: string; state?: string; country?: string };
+        };
+        const place =
+          revJson.address?.city ||
+          revJson.address?.town ||
+          revJson.address?.village ||
+          revJson.address?.state;
+        if (place) {
+          resolvedName = [place, revJson.address?.country].filter(Boolean).join(', ');
+        }
+      }
+    } catch {
+      // Fallback to coordinate label below
+    }
+    if (!resolvedName) {
+      resolvedName = `${lat.toFixed(2)}, ${lon.toFixed(2)}`;
+    }
+  }
+
+  if (lat === null || lon === null) {
+    throw new Error('Enter a city name or click Use GPS to set your location.');
+  }
+
+  const weatherUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,relative_humidity_2m&timezone=auto`;
+  const wRes = await fetch(weatherUrl, { signal: AbortSignal.timeout(5000) });
+  if (!wRes.ok) {
+    throw new Error(`Weather API returned HTTP ${wRes.status}`);
+  }
+  const wJson = (await wRes.json()) as {
+    current?: { temperature_2m?: number; relative_humidity_2m?: number };
+  };
+  const temp = wJson.current?.temperature_2m;
+  const hum = wJson.current?.relative_humidity_2m;
+  if (typeof temp !== 'number' || typeof hum !== 'number') {
+    throw new Error('Weather API response missing temperature or humidity.');
+  }
+
+  updateSettings({
+    weather_location: resolvedName,
+    weather_lat: lat,
+    weather_lon: lon,
+  });
+
+  state.weather = {
+    enabled: getSettings().location_weather_enabled,
+    location_name: resolvedName || `${lat.toFixed(2)}, ${lon.toFixed(2)}`,
+    latitude: lat,
+    longitude: lon,
+    temperature_c: Number(temp.toFixed(1)),
+    humidity_pct: Number(hum.toFixed(0)),
+    fetched_at: new Date().toISOString(),
+    source: 'open-meteo',
+    error: null,
+  };
+  state.oled.sync_seq += 1;
+  state.oled.last_synced_at = new Date().toISOString();
+  return state.weather;
 }
 
 function triggerGreeting(message: string, durationMs = 2000, trigger = 'manual'): void {
@@ -278,6 +410,7 @@ async function startServer() {
     state.previous_expression = state.expression;
     state.expression = expr;
     state.expression_source = source;
+    state.oled.summary_text = `Face: ${expr.charAt(0).toUpperCase()}${expr.slice(1)}`;
     state.oled.sync_seq += 1;
     state.oled.last_synced_at = new Date().toISOString();
 
@@ -313,6 +446,10 @@ async function startServer() {
     if (action === 'center') {
       state.servos.head_angle = settings.head_center_angle;
       state.servos.bottom_angle = settings.bottom_center_angle;
+      state.oled.summary_text = `Centered H:${state.servos.head_angle} B:${state.servos.bottom_angle}`;
+    } else if (action === 'scan') {
+      state.servos.head_angle = Math.max(0, settings.head_center_angle - 30);
+      state.oled.summary_text = 'Head Scan Active';
     } else {
       if (typeof body.head_angle === 'number' && Number.isFinite(body.head_angle)) {
         state.servos.head_angle = Math.max(0, Math.min(180, Math.round(body.head_angle)));
@@ -320,16 +457,23 @@ async function startServer() {
       if (typeof body.bottom_angle === 'number' && Number.isFinite(body.bottom_angle)) {
         state.servos.bottom_angle = Math.max(0, Math.min(180, Math.round(body.bottom_angle)));
       }
+      state.oled.summary_text = `Servo H:${state.servos.head_angle} B:${state.servos.bottom_angle}`;
     }
 
     state.servos.last_command_at = new Date().toISOString();
     state.servos.command_seq += 1;
+    state.oled.sync_seq += 1;
+    state.oled.last_synced_at = new Date().toISOString();
 
     res.json({
       ok: true,
       servos: state.servos,
       status: refreshTransientState(),
     });
+  });
+
+  app.get('/api/sensors/history', (_req, res) => {
+    res.json({ logs: getSensorLogs(20) });
   });
 
   app.post('/api/oled', (req, res) => {
@@ -401,11 +545,28 @@ async function startServer() {
     res.json({ settings: getSettings() });
   });
 
+  app.post('/api/weather/fetch', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const location = typeof body.location === 'string' ? body.location : undefined;
+    const lat = typeof body.lat === 'number' ? body.lat : undefined;
+    const lon = typeof body.lon === 'number' ? body.lon : undefined;
+    try {
+      const weather = await fetchOpenMeteoWeather({ location, lat, lon });
+      res.json({ ok: true, weather, status: refreshTransientState() });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to fetch location weather.';
+      state.weather.error = message;
+      res.status(400).json({ ok: false, error: message, status: refreshTransientState() });
+    }
+  });
+
   app.post('/api/settings', (req, res) => {
     const updated = updateSettings((req.body ?? {}) as Record<string, unknown>);
     state.settings = updated;
     state.oled.enabled = updated.oled_enabled;
     state.servos.auto_scan_active = updated.servo_auto_scan;
+    state.weather.enabled = updated.location_weather_enabled;
+    state.weather.location_name = updated.weather_location || state.weather.location_name;
     state.oled.sync_seq += 1;
     state.servos.command_seq += 1;
     res.json({ ok: true, settings: updated, status: refreshTransientState() });
@@ -416,6 +577,7 @@ async function startServer() {
     state.settings = reset;
     state.servos.head_angle = reset.head_center_angle;
     state.servos.bottom_angle = reset.bottom_center_angle;
+    state.weather.enabled = reset.location_weather_enabled;
     state.oled.sync_seq += 1;
     state.servos.command_seq += 1;
     res.json({ ok: true, settings: reset, status: refreshTransientState() });
@@ -435,70 +597,30 @@ async function startServer() {
     const detected = typeof body.detected_emotion === 'string'
       ? (body.detected_emotion.toLowerCase() as ExpressionType)
       : null;
+    const confidence = typeof body.confidence === 'number' ? Math.round(body.confidence) : 100;
 
-    if (detected && VALID_EXPRESSIONS.has(detected)) {
+    if (!state.webcam.active || state.webcam.faces_detected === 0 || !detected || !VALID_EXPRESSIONS.has(detected)) {
+      state.webcam.last_emotion = null;
+    } else {
       state.webcam.last_emotion = detected;
       const shouldApply = body.force_apply === true || settings.auto_emotion_mode;
-      if (shouldApply && state.expression !== detected) {
-        state.previous_expression = state.expression;
-        state.expression = detected;
-        state.expression_source = 'camera';
-        state.oled.sync_seq += 1;
-        state.oled.last_synced_at = new Date().toISOString();
+      if (shouldApply) {
+        const nextSummary =
+          detected === 'happy' && confidence >= 95
+            ? 'Happy 100% :D'
+            : `Cam: ${detected.charAt(0).toUpperCase()}${detected.slice(1)}`;
+        if (state.expression !== detected || state.oled.summary_text !== nextSummary) {
+          state.previous_expression = state.expression;
+          state.expression = detected;
+          state.expression_source = 'camera';
+          state.oled.summary_text = nextSummary;
+          state.oled.sync_seq += 1;
+          state.oled.last_synced_at = new Date().toISOString();
+        }
       }
     }
 
     res.json({ ok: true, status: refreshTransientState() });
-  });
-
-  app.get('/api/download-zip', (_req, res) => {
-    const tmpZip = path.join(os.tmpdir(), `treecko-bot-full-${Date.now()}.zip`);
-    const rootDir = process.cwd();
-    const pyScript = `
-import os, sys, zipfile
-root = sys.argv[1]
-out_zip = sys.argv[2]
-exclude_dirs = {'node_modules', 'dist', '.git', '.aistudio', '__pycache__', 'venv', '.venv'}
-exclude_files = {'treecko.db', 'bun.lock'}
-include_top = {'src', 'backend', 'server', 'esp32', 'arduino_uno'}
-top_files = {'.env.example', '.gitignore', 'README.md', 'index.html', 'metadata.json', 'package.json', 'render.yaml', 'server.ts', 'tsconfig.json', 'vite.config.ts'}
-
-with zipfile.ZipFile(out_zip, 'w', zipfile.ZIP_DEFLATED) as zf:
-    for fname in sorted(top_files):
-        fpath = os.path.join(root, fname)
-        if os.path.isfile(fpath):
-            zf.write(fpath, os.path.join('treecko-bot', fname))
-    for dname in sorted(include_top):
-        dpath = os.path.join(root, dname)
-        if not os.path.isdir(dpath):
-            continue
-        for cur, dirs, files in os.walk(dpath):
-            dirs[:] = [d for d in sorted(dirs) if d not in exclude_dirs and not (dname == 'backend' and d == 'static')]
-            for f in sorted(files):
-                if f in exclude_files or f.endswith('.pyc') or f.endswith('.zip') or f.endswith('.db'):
-                    continue
-                full = os.path.join(cur, f)
-                rel = os.path.relpath(full, root)
-                zf.write(full, os.path.join('treecko-bot', rel))
-`;
-    execFile('python3', ['-c', pyScript, rootDir, tmpZip], (err) => {
-      if (err || !fs.existsSync(tmpZip)) {
-        res.status(500).json({ error: 'Unable to create project zip archive.' });
-        return;
-      }
-      try {
-        const data = fs.readFileSync(tmpZip);
-        fs.unlink(tmpZip, () => {});
-        res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', 'attachment; filename="treecko-bot-full.zip"');
-        res.setHeader('Content-Length', String(data.length));
-        res.setHeader('Cache-Control', 'no-store');
-        res.send(data);
-      } catch {
-        fs.unlink(tmpZip, () => {});
-        res.status(500).json({ error: 'Failed to read zip archive.' });
-      }
-    });
   });
 
   // Vite dev middleware in development, static dist serving in production

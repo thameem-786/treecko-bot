@@ -1,13 +1,14 @@
 /*
  * ============================================================================
  * Treecko Bot — ESP32 Wi-Fi + OLED Bridge (Paired with Arduino Uno)
- * Compatible with Arduino IDE 1.8.19+
+ * Compatible with Arduino IDE 1.8.19+ / 2.x (ArduinoJson v6 & v7)
  *
  * Use this sketch when sensors (DHT11, PIR, HC-SR04) & SG90 servos are wired
  * to an Arduino Uno running `TreeckoUnoBridge.ino`, while the ESP32 handles:
- *   1. SSD1306 0.96" 128x64 I2C OLED (SDA -> GPIO 21, SCL -> GPIO 22, 0x3C)
+ *   1. SSD1306 0.96" 128x64 I2C OLED (SDA -> GPIO 21, SCL -> GPIO 22, 0x3C / 0x3D)
  *   2. Wi-Fi & HTTPS/HTTP sync with Flask/Render Dashboard
  *   3. UART2 Bridge to Arduino Uno (GPIO 16 RX2, GPIO 17 TX2 @ 9600 baud)
+ *   4. USB Serial Monitor commands (115200 baud) for live face & OLED sync
  *
  * Required Libraries:
  *   Adafruit GFX Library, Adafruit SSD1306, ArduinoJson
@@ -24,27 +25,28 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 
-// ============================================================================
-// USER CONFIGURATION (Can also be updated live from Dashboard USB Wi-Fi modal)
-// ============================================================================
+#if defined(ARDUINOJSON_VERSION_MAJOR) && ARDUINOJSON_VERSION_MAJOR >= 7
+  #define TREECKO_JSON_DOC(size) JsonDocument doc
+#else
+  #define TREECKO_JSON_DOC(size) StaticJsonDocument<size> doc
+#endif
+
 const char* DEFAULT_WIFI_SSID     = "YOUR_WIFI_SSID";
 const char* DEFAULT_WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-// Local Ubuntu Flask: "http://192.168.1.100:5000"
-// Render Cloud URL:   "https://your-treecko-bot.onrender.com"
 String BACKEND_URL        = "https://your-treecko-bot.onrender.com";
-
 String wifiSsid = DEFAULT_WIFI_SSID;
 String wifiPass = DEFAULT_WIFI_PASSWORD;
 
 const char* DEVICE_ID        = "esp32-uno-bridge-01";
-const char* FIRMWARE_VERSION = "1.1.0-uno-bridge";
+const char* FIRMWARE_VERSION = "1.2.0-uno-bridge";
 
-#define OLED_SDA_PIN   21
-#define OLED_SCL_PIN   22
-#define OLED_I2C_ADDR  0x3C
-#define SCREEN_WIDTH   128
-#define SCREEN_HEIGHT  64
+#define OLED_SDA_PIN       21
+#define OLED_SCL_PIN       22
+#define OLED_I2C_PRIMARY   0x3C
+#define OLED_I2C_SECONDARY 0x3D
+#define SCREEN_WIDTH       128
+#define SCREEN_HEIGHT      64
 
 #define UNO_RX2_PIN    16  // Connect via 1k/2k divider from Uno Pin 1 (TX)
 #define UNO_TX2_PIN    17  // Connect directly to Uno Pin 0 (RX)
@@ -52,7 +54,10 @@ const char* FIRMWARE_VERSION = "1.1.0-uno-bridge";
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 Preferences prefs;
 WebServer localServer(80);
-bool wasWifiConnected = false;
+bool wasWifiConnected   = false;
+bool oledInitialized    = false;
+uint8_t activeOledAddr  = OLED_I2C_PRIMARY;
+bool usbTelemetryStream = true;
 
 enum FaceExpression {
   FACE_NEUTRAL = 0,
@@ -76,10 +81,12 @@ unsigned long greetingEndMs = 0;
 unsigned long lastOledSyncSeq = 0;
 unsigned long lastServoCmdSeq = 0;
 
-// Latest sensor telemetry received from Arduino Uno
 float lastTempC       = 0.0f;
 float lastHumidity    = 0.0f;
 bool dhtValid         = false;
+float ambientTempC    = NAN;
+float ambientHum      = NAN;
+bool ambientValid     = false;
 float lastDistanceCm  = -1.0f;
 bool motionDetected   = false;
 int headAngle         = 90;
@@ -90,6 +97,7 @@ float animationSpeed            = 1.0f;
 unsigned long lastWifiAttemptMs = 0;
 unsigned long lastHeartbeatMs   = 0;
 unsigned long lastSensorPostMs  = 0;
+unsigned long lastUsbTelemMs    = 0;
 unsigned long nextBlinkAtMs     = 3200;
 unsigned long blinkEndMs        = 0;
 bool isBlinking                 = false;
@@ -104,12 +112,12 @@ FaceExpression parseFaceName(const String& name) {
   String lower = name;
   lower.toLowerCase();
   lower.trim();
-  if (lower == "happy")     return FACE_HAPPY;
-  if (lower == "sad")       return FACE_SAD;
-  if (lower == "angry")     return FACE_ANGRY;
-  if (lower == "lovely")    return FACE_LOVELY;
-  if (lower == "surprised") return FACE_SURPRISED;
-  if (lower == "sleepy")    return FACE_SLEEPY;
+  if (lower == "happy" || lower == "smile" || lower == "joy") return FACE_HAPPY;
+  if (lower == "sad" || lower == "cry")                        return FACE_SAD;
+  if (lower == "angry" || lower == "mad")                      return FACE_ANGRY;
+  if (lower == "lovely" || lower == "love" || lower == "heart") return FACE_LOVELY;
+  if (lower == "surprised" || lower == "wow" || lower == "shock") return FACE_SURPRISED;
+  if (lower == "sleepy" || lower == "sleep" || lower == "tired") return FACE_SLEEPY;
   return FACE_NEUTRAL;
 }
 
@@ -123,6 +131,102 @@ String faceToString(FaceExpression f) {
     case FACE_SLEEPY:    return "sleepy";
     default:             return "neutral";
   }
+}
+
+FaceExpression nextFaceExpression(FaceExpression f) {
+  return (FaceExpression)(((int)f + 1) % 7);
+}
+
+void setFaceWithBlink(FaceExpression nextF, const String& summary = "") {
+  if (nextF != currentFace) {
+    isBlinking = true;
+    blinkEndMs = millis() + 95;
+  }
+  currentFace = nextF;
+  if (summary.length() > 0) {
+    oledSummaryText = summary.substring(0, 21);
+  }
+  oledNeedsRedraw = true;
+  Serial2.println("CMD:FACE=" + faceToString(currentFace));
+}
+
+void printUsbTelemetry(bool force = false) {
+  if (!usbTelemetryStream && !force) return;
+  float txTemp = dhtValid ? lastTempC : (ambientValid ? ambientTempC : -999.0f);
+  float txHum  = dhtValid ? lastHumidity : (ambientValid ? ambientHum : -999.0f);
+  Serial.printf(
+    "[TELEM] face=%s temp=%.1f hum=%.0f dht=%d amb=%d dist=%.1f pir=%d head=%d bot=%d oled=%d i2c=0x%02X wifi=%s ip=%s\n",
+    faceToString(currentFace).c_str(),
+    txTemp,
+    txHum,
+    dhtValid ? 1 : 0,
+    ambientValid ? 1 : 0,
+    lastDistanceCm,
+    motionDetected ? 1 : 0,
+    headAngle,
+    bottomAngle,
+    oledEnabled ? 1 : 0,
+    activeOledAddr,
+    WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
+    WiFi.localIP().toString().c_str()
+  );
+}
+
+bool initOledDisplay() {
+  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
+  Wire.setClock(100000);
+  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_PRIMARY)) {
+    activeOledAddr = OLED_I2C_PRIMARY;
+    oledInitialized = true;
+  } else if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_SECONDARY)) {
+    activeOledAddr = OLED_I2C_SECONDARY;
+    oledInitialized = true;
+  } else {
+    oledInitialized = false;
+    Serial.println("[OLED] ERROR: SSD1306 not found at 0x3C or 0x3D! Check SDA=GPIO21 SCL=GPIO22 VCC=3.3V.");
+    return false;
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(10, 22);
+  display.println("Treecko Uno Bridge");
+  display.setCursor(20, 36);
+  display.printf("OLED 0x%02X OK", activeOledAddr);
+  display.display();
+  Serial.printf("[OLED] Initialized SSD1306 at 0x%02X\n", activeOledAddr);
+  return true;
+}
+
+void runI2cScan() {
+  Serial.printf("[I2C] Scanning SDA=GPIO%d SCL=GPIO%d...\n", OLED_SDA_PIN, OLED_SCL_PIN);
+  int count = 0;
+  for (uint8_t addr = 1; addr < 127; addr++) {
+    Wire.beginTransmission(addr);
+    if (Wire.endTransmission() == 0) {
+      Serial.printf("[I2C] Found device at 0x%02X%s\n", addr, (addr == 0x3C || addr == 0x3D) ? " (SSD1306 OLED)" : "");
+      count++;
+    }
+  }
+  if (count == 0) {
+    Serial.println("[I2C] No I2C devices found on GPIO21/22.");
+  }
+}
+
+void runOledDiagnosticTest() {
+  if (!oledInitialized && !initOledDisplay()) return;
+  display.clearDisplay();
+  display.drawRect(0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, SSD1306_WHITE);
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(16, 14);
+  display.println("TREECKO OLED OK!");
+  display.setCursor(14, 28);
+  display.printf("Addr: 0x%02X Bridge", activeOledAddr);
+  display.setCursor(18, 42);
+  display.println("USB Serial Sync");
+  display.display();
+  Serial.printf("[OLED] Test pattern rendered at 0x%02X\n", activeOledAddr);
 }
 
 void loadWifiCredentials() {
@@ -193,7 +297,7 @@ void sendCorsHeaders() {
 
 void handleLocalStatus() {
   sendCorsHeaders();
-  StaticJsonDocument<320> doc;
+  TREECKO_JSON_DOC(384);
   doc["online"] = true;
   doc["device_id"] = DEVICE_ID;
   doc["ip"] = WiFi.localIP().toString();
@@ -224,30 +328,30 @@ void handleLocalStatus() {
 void handleLocalCmd() {
   sendCorsHeaders();
   if (localServer.hasArg("face")) {
-    currentFace = parseFaceName(localServer.arg("face"));
-    oledNeedsRedraw = true;
+    setFaceWithBlink(parseFaceName(localServer.arg("face")));
   }
   if (localServer.hasArg("greet")) {
     previousFace = currentFace;
-    currentFace = FACE_HAPPY;
+    setFaceWithBlink(FACE_HAPPY, "Vanakkam! Hello!");
     greetingActive = true;
     greetingMessage = "Vanakkam! Hello!";
     greetingEndMs = millis() + 2000;
-    oledNeedsRedraw = true;
     Serial2.println("CMD:GREET");
   }
   if (localServer.hasArg("head")) {
-    Serial2.printf("CMD:HEAD=%d\n", localServer.arg("head").toInt());
+    headAngle = localServer.arg("head").toInt();
+    Serial2.printf("CMD:HEAD=%d\n", headAngle);
   }
   if (localServer.hasArg("bottom")) {
-    Serial2.printf("CMD:BOTTOM=%d\n", localServer.arg("bottom").toInt());
+    bottomAngle = localServer.arg("bottom").toInt();
+    Serial2.printf("CMD:BOTTOM=%d\n", bottomAngle);
   }
   if (localServer.hasArg("oled")) {
     oledEnabled = (localServer.arg("oled") == "1" || localServer.arg("oled") == "true");
     oledNeedsRedraw = true;
   }
   if (localServer.hasArg("summary")) {
-    oledSummaryText = localServer.arg("summary");
+    oledSummaryText = localServer.arg("summary").substring(0, 21);
     oledNeedsRedraw = true;
   }
   localServer.send(200, "application/json", "{\"ok\":true}");
@@ -274,6 +378,7 @@ void drawHeart(int cx, int cy, int r) {
 }
 
 void drawOled() {
+  if (!oledInitialized) return;
   if (!oledEnabled) {
     display.clearDisplay();
     display.display();
@@ -284,14 +389,21 @@ void drawOled() {
   display.setTextSize(1);
   display.setTextColor(SSD1306_WHITE);
   display.setCursor(0, 0);
-  display.print(WiFi.status() == WL_CONNECTED ? "WF:OK " : "WF:-- ");
+  display.print(WiFi.status() == WL_CONNECTED ? "WF:OK " : "USB   ");
   if (dhtValid) {
+    display.print("T:");
     display.print((int)round(lastTempC));
-    display.print("C ");
+    display.print("C H:");
     display.print((int)round(lastHumidity));
     display.print("%");
+  } else if (ambientValid) {
+    display.print("T:");
+    display.print((int)round(ambientTempC));
+    display.print("C H:");
+    display.print((int)round(ambientHum));
+    display.print("%");
   } else {
-    display.print("--C --%");
+    display.print("T:--C H:--%");
   }
   display.drawFastHLine(0, 10, SCREEN_WIDTH, SSD1306_WHITE);
 
@@ -423,14 +535,14 @@ void pollUnoSerial() {
         parseUnoLine(unoRxBuffer);
         unoRxBuffer = "";
       }
-    } else {
+    } else if (unoRxBuffer.length() < 160) {
       unoRxBuffer += c;
     }
   }
 }
 
 void applyBackendPayload(const String& payload) {
-  StaticJsonDocument<1024> doc;
+  TREECKO_JSON_DOC(1024);
   if (deserializeJson(doc, payload)) return;
 
   bool newOled = doc["oled_enabled"] | true;
@@ -443,7 +555,20 @@ void applyBackendPayload(const String& payload) {
   tempIntervalMs = (unsigned long)max(2, intervalSec) * 1000UL;
   animationSpeed = doc["animation_speed"] | 1.0f;
 
-  // Push config down to Arduino Uno
+  bool newAmbientValid = doc["ambient_valid"] | false;
+  if (newAmbientValid) {
+    float nextAT = doc["ambient_temp"] | NAN;
+    float nextAH = doc["ambient_hum"] | NAN;
+    if (!isnan(nextAT) && !isnan(nextAH)) {
+      if (!ambientValid || fabs(nextAT - ambientTempC) >= 0.4f || fabs(nextAH - ambientHum) >= 1.0f) {
+        ambientTempC = nextAT;
+        ambientHum = nextAH;
+        ambientValid = true;
+        oledNeedsRedraw = true;
+      }
+    }
+  }
+
   Serial2.printf(
     "CMD:CFG=%d,%d,%d,%d,%d,%d,%d,%d\n",
     (doc["dht11_enabled"] | true) ? 1 : 0,
@@ -470,16 +595,16 @@ void applyBackendPayload(const String& payload) {
       greetingEndMs = millis() + 2000;
       Serial2.println("CMD:GREET");
     }
-    currentFace = desired;
-    oledSummaryText = summary;
-    oledNeedsRedraw = true;
+    setFaceWithBlink(desired, summary);
   }
 
   unsigned long servoSeq = doc["servo_command_seq"] | 0;
   if (servoSeq != lastServoCmdSeq) {
     lastServoCmdSeq = servoSeq;
-    Serial2.printf("CMD:HEAD=%d\n", (int)(doc["head_angle"] | 90));
-    Serial2.printf("CMD:BOTTOM=%d\n", (int)(doc["bottom_angle"] | 90));
+    headAngle = doc["head_angle"] | 90;
+    bottomAngle = doc["bottom_angle"] | 90;
+    Serial2.printf("CMD:HEAD=%d\n", headAngle);
+    Serial2.printf("CMD:BOTTOM=%d\n", bottomAngle);
   }
 }
 
@@ -510,17 +635,17 @@ int postJsonToBackend(const String& endpointPath, const String& jsonStr, String&
 
 void sendHeartbeat() {
   if (WiFi.status() != WL_CONNECTED) return;
-  StaticJsonDocument<256> body;
-  body["device_id"] = DEVICE_ID;
-  body["ip"] = WiFi.localIP().toString();
-  body["rssi"] = WiFi.RSSI();
-  body["firmware_version"] = FIRMWARE_VERSION;
-  body["current_face"] = faceToString(currentFace);
-  body["head_angle"] = headAngle;
-  body["bottom_angle"] = bottomAngle;
+  TREECKO_JSON_DOC(256);
+  doc["device_id"] = DEVICE_ID;
+  doc["ip"] = WiFi.localIP().toString();
+  doc["rssi"] = WiFi.RSSI();
+  doc["firmware_version"] = FIRMWARE_VERSION;
+  doc["current_face"] = faceToString(currentFace);
+  doc["head_angle"] = headAngle;
+  doc["bottom_angle"] = bottomAngle;
 
   String jsonStr, resp;
-  serializeJson(body, jsonStr);
+  serializeJson(doc, jsonStr);
   if (postJsonToBackend("/api/esp32/heartbeat", jsonStr, resp) == 200) {
     applyBackendPayload(resp);
   }
@@ -528,21 +653,172 @@ void sendHeartbeat() {
 
 void sendSensorData() {
   if (WiFi.status() != WL_CONNECTED) return;
-  StaticJsonDocument<256> body;
-  body["device_id"] = DEVICE_ID;
-  body["ip"] = WiFi.localIP().toString();
+  TREECKO_JSON_DOC(256);
+  doc["device_id"] = DEVICE_ID;
+  doc["ip"] = WiFi.localIP().toString();
   if (dhtValid) {
-    body["temperature"] = lastTempC;
-    body["humidity"] = lastHumidity;
+    doc["temperature"] = lastTempC;
+    doc["humidity"] = lastHumidity;
   }
-  body["dht_valid"] = dhtValid;
-  if (lastDistanceCm > 0) body["distance_cm"] = lastDistanceCm;
-  body["motion_detected"] = motionDetected;
+  doc["dht_valid"] = dhtValid;
+  if (lastDistanceCm > 0) doc["distance_cm"] = lastDistanceCm;
+  doc["motion_detected"] = motionDetected;
 
   String jsonStr, resp;
-  serializeJson(body, jsonStr);
+  serializeJson(doc, jsonStr);
   if (postJsonToBackend("/api/esp32/sensors", jsonStr, resp) == 200) {
     applyBackendPayload(resp);
+  }
+}
+
+void handleUsbCommand(String cmd) {
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  String upper = cmd;
+  upper.toUpperCase();
+
+  if (upper == "HELP") {
+    Serial.println("=== Treecko ESP32+Uno Bridge Commands (115200 baud) ===");
+    Serial.println("  FACE:<neutral|happy|sad|angry|lovely|surprised|sleepy|NEXT>");
+    Serial.println("  OLED:<ON|OFF|TEXT:<msg>> | BLINK | TEST:OLED | I2C_SCAN");
+    Serial.println("  AMBIENT:<temp>|<hum> | SYNC:<face>|<temp>|<hum>|<msg>");
+    Serial.println("  GREET | SCAN | HEAD:<0-180> | BOTTOM:<0-180> | CENTER");
+    Serial.println("  STATUS | PING | WIFI:<ssid>|<pass>|<url> | WIFI_RESET");
+  } else if (upper == "PING") {
+    Serial.printf("[PONG] fw=%s oled=%s addr=0x%02X face=%s\n", FIRMWARE_VERSION, oledInitialized ? "OK" : "ERR", activeOledAddr, faceToString(currentFace).c_str());
+  } else if (upper == "STATUS") {
+    printUsbTelemetry(true);
+  } else if (upper == "I2C_SCAN") {
+    runI2cScan();
+  } else if (upper == "TEST:OLED" || upper == "OLED:TEST") {
+    runOledDiagnosticTest();
+  } else if (upper == "BLINK") {
+    isBlinking = true;
+    blinkEndMs = millis() + 140;
+    oledNeedsRedraw = true;
+    Serial.println("[OLED] Blink triggered");
+  } else if (upper == "CENTER") {
+    headAngle = 90;
+    bottomAngle = 90;
+    Serial2.println("CMD:HEAD=90");
+    Serial2.println("CMD:BOTTOM=90");
+    Serial.println("[SERVO] Centered Head=90 Bottom=90");
+  } else if (upper.startsWith("AMBIENT:")) {
+    String payload = cmd.substring(8);
+    int sep = payload.indexOf('|');
+    if (sep > 0) {
+      float t = payload.substring(0, sep).toFloat();
+      float h = payload.substring(sep + 1).toFloat();
+      if (!isnan(t) && !isnan(h)) {
+        ambientTempC = t;
+        ambientHum = h;
+        ambientValid = true;
+        oledNeedsRedraw = true;
+        Serial.printf("[OLED] Ambient synced T=%.1fC H=%.0f%%\n", ambientTempC, ambientHum);
+      }
+    }
+  } else if (upper.startsWith("SYNC:")) {
+    String payload = cmd.substring(5);
+    int p1 = payload.indexOf('|');
+    int p2 = (p1 >= 0) ? payload.indexOf('|', p1 + 1) : -1;
+    int p3 = (p2 >= 0) ? payload.indexOf('|', p2 + 1) : -1;
+    if (p1 > 0) {
+      String fName = payload.substring(0, p1);
+      if (p2 > p1) {
+        String tStr = payload.substring(p1 + 1, p2);
+        String hStr = (p3 > p2) ? payload.substring(p2 + 1, p3) : payload.substring(p2 + 1);
+        if (tStr != "--" && hStr != "--") {
+          ambientTempC = tStr.toFloat();
+          ambientHum = hStr.toFloat();
+          ambientValid = true;
+        }
+      }
+      String msg = (p3 >= 0) ? payload.substring(p3 + 1) : ("Face: " + fName);
+      setFaceWithBlink(parseFaceName(fName), msg);
+      Serial.println("[SYNC] OLED updated -> " + faceToString(currentFace) + " | " + oledSummaryText);
+    }
+  } else if (upper.startsWith("WIFI:")) {
+    String payload = cmd.substring(5);
+    int sep1 = payload.indexOf('|');
+    int sep2 = (sep1 >= 0) ? payload.indexOf('|', sep1 + 1) : -1;
+    if (sep1 > 0) {
+      String newSsid = payload.substring(0, sep1);
+      String newPass = (sep2 >= 0) ? payload.substring(sep1 + 1, sep2) : payload.substring(sep1 + 1);
+      String newUrl  = (sep2 >= 0) ? payload.substring(sep2 + 1) : "";
+      newSsid.trim();
+      newUrl.trim();
+      saveWifiCredentials(newSsid, newPass, newUrl);
+      WiFi.disconnect(true);
+      wasWifiConnected = false;
+      lastWifiAttemptMs = 0;
+      Serial.println("[WIFI] Saved credentials for " + wifiSsid + " — reconnecting...");
+      ensureWifiConnected();
+    } else {
+      Serial.println("[WIFI] Invalid format. Expected WIFI:<ssid>|<pass>|<url>");
+    }
+  } else if (upper == "WIFI_RESET") {
+    prefs.begin("treecko", false);
+    prefs.clear();
+    prefs.end();
+    wifiSsid = DEFAULT_WIFI_SSID;
+    wifiPass = DEFAULT_WIFI_PASSWORD;
+    WiFi.disconnect(true);
+    wasWifiConnected = false;
+    lastWifiAttemptMs = 0;
+    Serial.println("[WIFI] NVS credentials cleared.");
+  } else if (upper == "FACE:NEXT" || upper == "FACE:CYCLE" || upper == "NEXT") {
+    FaceExpression nextF = nextFaceExpression(currentFace);
+    String label = faceToString(nextF);
+    label.setCharAt(0, toupper(label.charAt(0)));
+    setFaceWithBlink(nextF, "Face: " + label);
+    Serial.println("[SERIAL] Cycled face to " + faceToString(currentFace));
+  } else if (upper.startsWith("FACE:")) {
+    FaceExpression nextF = parseFaceName(cmd.substring(5));
+    String label = faceToString(nextF);
+    label.setCharAt(0, toupper(label.charAt(0)));
+    setFaceWithBlink(nextF, "Face: " + label);
+    Serial.println("[SERIAL] Face set to " + faceToString(currentFace));
+  } else if (upper == "NEUTRAL" || upper == "HAPPY" || upper == "SAD" || upper == "ANGRY" || upper == "LOVELY" || upper == "SURPRISED" || upper == "SLEEPY") {
+    FaceExpression nextF = parseFaceName(upper);
+    String label = faceToString(nextF);
+    label.setCharAt(0, toupper(label.charAt(0)));
+    setFaceWithBlink(nextF, "Face: " + label);
+    Serial.println("[SERIAL] Face set to " + faceToString(currentFace));
+  } else if (upper == "GREET") {
+    previousFace = currentFace;
+    setFaceWithBlink(FACE_HAPPY, "Vanakkam! Hello!");
+    greetingActive = true;
+    greetingMessage = "Vanakkam! Hello!";
+    greetingEndMs = millis() + 2000;
+    Serial2.println("CMD:GREET");
+    Serial.println("[GREETING] Forwarded to Uno & OLED");
+  } else if (upper == "SCAN") {
+    Serial2.println("CMD:SCAN");
+    Serial.println("[SERVO] Forwarded head scan to Uno");
+  } else if (upper.startsWith("HEAD:")) {
+    headAngle = constrain(cmd.substring(5).toInt(), 0, 180);
+    Serial2.printf("CMD:HEAD=%d\n", headAngle);
+    Serial.printf("[SERVO] Head -> %d\n", headAngle);
+  } else if (upper.startsWith("BOTTOM:")) {
+    bottomAngle = constrain(cmd.substring(7).toInt(), 0, 180);
+    Serial2.printf("CMD:BOTTOM=%d\n", bottomAngle);
+    Serial.printf("[SERVO] Bottom -> %d\n", bottomAngle);
+  } else if (upper == "OLED:ON") {
+    oledEnabled = true;
+    oledNeedsRedraw = true;
+    Serial.println("[OLED] Enabled");
+  } else if (upper == "OLED:OFF") {
+    oledEnabled = false;
+    oledNeedsRedraw = true;
+    Serial.println("[OLED] Disabled");
+  } else if (upper.startsWith("OLED:TEXT:")) {
+    oledSummaryText = cmd.substring(10).substring(0, 21);
+    oledEnabled = true;
+    oledNeedsRedraw = true;
+    Serial.println("[OLED] Text -> " + oledSummaryText);
+  } else {
+    Serial.println("[SERIAL] Unknown command '" + cmd + "'. Type HELP");
   }
 }
 
@@ -550,65 +826,11 @@ void pollUsbSerialCommands() {
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
-      usbRxBuffer.trim();
       if (usbRxBuffer.length() > 0) {
-        String upper = usbRxBuffer;
-        upper.toUpperCase();
-        if (upper.startsWith("WIFI:")) {
-          String payload = usbRxBuffer.substring(5);
-          int sep1 = payload.indexOf('|');
-          int sep2 = (sep1 >= 0) ? payload.indexOf('|', sep1 + 1) : -1;
-          if (sep1 > 0) {
-            String newSsid = payload.substring(0, sep1);
-            String newPass = (sep2 >= 0) ? payload.substring(sep1 + 1, sep2) : payload.substring(sep1 + 1);
-            String newUrl  = (sep2 >= 0) ? payload.substring(sep2 + 1) : "";
-            newSsid.trim();
-            newUrl.trim();
-            saveWifiCredentials(newSsid, newPass, newUrl);
-            WiFi.disconnect(true);
-            wasWifiConnected = false;
-            lastWifiAttemptMs = 0;
-            Serial.println("[WIFI] Saved credentials for " + wifiSsid + " — reconnecting...");
-            ensureWifiConnected();
-          } else {
-            Serial.println("[WIFI] Invalid format. Expected WIFI:<ssid>|<pass>|<url>");
-          }
-        } else if (upper == "WIFI_RESET") {
-          prefs.begin("treecko", false);
-          prefs.clear();
-          prefs.end();
-          wifiSsid = DEFAULT_WIFI_SSID;
-          wifiPass = DEFAULT_WIFI_PASSWORD;
-          WiFi.disconnect(true);
-          wasWifiConnected = false;
-          lastWifiAttemptMs = 0;
-          Serial.println("[WIFI] NVS credentials cleared.");
-        } else if (upper.startsWith("FACE:")) {
-          currentFace = parseFaceName(usbRxBuffer.substring(5));
-          oledNeedsRedraw = true;
-        } else if (upper == "GREET") {
-          Serial2.println("CMD:GREET");
-        } else if (upper == "SCAN") {
-          Serial2.println("CMD:SCAN");
-        } else if (upper.startsWith("HEAD:")) {
-          Serial2.println("CMD:HEAD=" + usbRxBuffer.substring(5));
-        } else if (upper.startsWith("BOTTOM:")) {
-          Serial2.println("CMD:BOTTOM=" + usbRxBuffer.substring(7));
-        } else if (upper == "OLED:ON") {
-          oledEnabled = true;
-          oledNeedsRedraw = true;
-        } else if (upper == "OLED:OFF") {
-          oledEnabled = false;
-          oledNeedsRedraw = true;
-        } else if (upper == "STATUS") {
-          Serial.printf("WiFi=%s IP=%s Temp=%.1f Hum=%.0f Dist=%.1f PIR=%d\n",
-            WiFi.status() == WL_CONNECTED ? "OK" : "DOWN",
-            WiFi.localIP().toString().c_str(),
-            lastTempC, lastHumidity, lastDistanceCm, motionDetected ? 1 : 0);
-        }
+        handleUsbCommand(usbRxBuffer);
         usbRxBuffer = "";
       }
-    } else {
+    } else if (usbRxBuffer.length() < 250) {
       usbRxBuffer += c;
     }
   }
@@ -616,21 +838,16 @@ void pollUsbSerialCommands() {
 
 void setup() {
   Serial.begin(115200);
+  delay(200);
+  Serial.println("\n=== Treecko Uno+ESP32 Bridge Starting ===");
   Serial2.begin(9600, SERIAL_8N1, UNO_RX2_PIN, UNO_TX2_PIN);
 
-  Wire.begin(OLED_SDA_PIN, OLED_SCL_PIN);
-  if (display.begin(SSD1306_SWITCHCAPVCC, OLED_I2C_ADDR)) {
-    display.clearDisplay();
-    display.setTextSize(1);
-    display.setTextColor(SSD1306_WHITE);
-    display.setCursor(12, 26);
-    display.println("Treecko Uno Bridge");
-    display.display();
-  }
-
+  initOledDisplay();
   loadWifiCredentials();
   setupLocalWebServer();
   ensureWifiConnected();
+  oledNeedsRedraw = true;
+  printUsbTelemetry(true);
 }
 
 void loop() {
@@ -641,12 +858,18 @@ void loop() {
   pollUnoSerial();
   updateAnimations();
 
-  if (now - lastHeartbeatMs >= 1200) {
+  if (usbTelemetryStream && (now - lastUsbTelemMs >= 3000)) {
+    lastUsbTelemMs = now;
+    printUsbTelemetry(false);
+  }
+
+  unsigned long hbInterval = BACKEND_URL.startsWith("https://") ? 900UL : 450UL;
+  if (now - lastHeartbeatMs >= hbInterval) {
     lastHeartbeatMs = now;
     sendHeartbeat();
   }
-  if (now - lastSensorPostMs >= tempIntervalMs) {
-    lastSensorPostMs = now;
+  if (now - lastSensorSendMs >= tempIntervalMs) {
+    lastSensorSendMs = now;
     sendSensorData();
   }
 }

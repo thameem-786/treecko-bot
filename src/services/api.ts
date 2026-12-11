@@ -1,4 +1,4 @@
-import type { ChatMessage, ExpressionType, RobotSettings, RobotStatus } from '../types/treecko';
+import type { ChatMessage, ExpressionType, RobotSettings, RobotStatus, SensorLogEntry } from '../types/treecko';
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const res = await fetch(path, {
@@ -58,7 +58,7 @@ export const api = {
       body: JSON.stringify({ message, duration_ms, trigger }),
     }),
 
-  controlServo: (payload: { action?: 'set' | 'center'; head_angle?: number; bottom_angle?: number }) =>
+  controlServo: (payload: { action?: 'set' | 'center' | 'scan'; head_angle?: number; bottom_angle?: number }) =>
     request<{ ok: boolean; status: RobotStatus }>('/api/servo', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -105,6 +105,7 @@ export const api = {
     webcam_active: boolean;
     faces_detected: number;
     detected_emotion: ExpressionType | null;
+    confidence?: number;
     force_apply?: boolean;
     engine?: string;
   }) =>
@@ -112,6 +113,17 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getSensorHistory: () => request<{ logs: SensorLogEntry[] }>('/api/sensors/history'),
+
+  fetchLocationWeather: (payload: { location?: string; lat?: number; lon?: number }) =>
+    request<{ ok: boolean; weather: RobotStatus['weather']; status: RobotStatus }>(
+      '/api/weather/fetch',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   pushEsp32SensorsToBackend: (payload: {
     device_id?: string;
@@ -170,27 +182,5 @@ export const api = {
     } finally {
       window.clearTimeout(timer);
     }
-  },
-
-  downloadProjectZip: async (): Promise<void> => {
-    const res = await fetch('/api/download-zip', { cache: 'no-store' });
-    if (!res.ok) {
-      throw new Error(`Download failed (HTTP ${res.status})`);
-    }
-    const buf = await res.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-    // Verify ZIP PK signature (0x50, 0x4B) so HTML redirects are never saved as .zip
-    if (bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b) {
-      throw new Error('Server did not return a valid ZIP archive. Use AI Studio top-right Download App instead.');
-    }
-    const blob = new Blob([buf], { type: 'application/zip' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'treecko-bot-full.zip';
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
   },
 };

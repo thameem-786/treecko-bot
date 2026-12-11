@@ -1,5 +1,8 @@
 import threading
 import time
+import json
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 
@@ -39,6 +42,17 @@ class RobotManager:
                 "distance_cm": None,
                 "motion_detected": False,
                 "last_sensor_at": None,
+            },
+            "weather": {
+                "enabled": initial.get("location_weather_enabled", True),
+                "location_name": initial.get("weather_location") or None,
+                "latitude": initial.get("weather_lat"),
+                "longitude": initial.get("weather_lon"),
+                "temperature_c": None,
+                "humidity_pct": None,
+                "fetched_at": None,
+                "source": "none",
+                "error": None,
             },
             "servos": {
                 "head_angle": initial["head_center_angle"],
@@ -99,6 +113,7 @@ class RobotManager:
         self.state["settings"] = settings
         self.state["oled"]["enabled"] = settings["oled_enabled"]
         self.state["servos"]["auto_scan_active"] = settings["servo_auto_scan"]
+        self.state["weather"]["enabled"] = settings.get("location_weather_enabled", True)
         self.state["server_time"] = _iso_now()
         return self.state
 
@@ -110,6 +125,31 @@ class RobotManager:
         with self._lock:
             s = self._refresh_locked()
             cfg = s["settings"]
+            use_dht = cfg["dht11_enabled"] and s["sensors"]["dht_valid"] and s["sensors"]["temperature_c"] is not None
+            use_weather = (
+                not use_dht
+                and cfg.get("location_weather_enabled", True)
+                and s["weather"]["temperature_c"] is not None
+                and s["weather"]["humidity_pct"] is not None
+            )
+            ambient_temp = (
+                s["sensors"]["temperature_c"]
+                if use_dht
+                else (
+                    s["weather"]["temperature_c"]
+                    if use_weather
+                    else (s["sensors"]["temperature_c"] if s["sensors"]["temperature_c"] is not None else s["weather"]["temperature_c"])
+                )
+            )
+            ambient_hum = (
+                s["sensors"]["humidity_pct"]
+                if use_dht
+                else (
+                    s["weather"]["humidity_pct"]
+                    if use_weather
+                    else (s["sensors"]["humidity_pct"] if s["sensors"]["humidity_pct"] is not None else s["weather"]["humidity_pct"])
+                )
+            )
             return {
                 "ok": True,
                 "desired_face": s["expression"],
@@ -130,6 +170,9 @@ class RobotManager:
                 "ultrasonic_threshold_cm": cfg["ultrasonic_threshold_cm"],
                 "temp_interval_sec": cfg["temp_interval_sec"],
                 "animation_speed": cfg["animation_speed"],
+                "ambient_temp": ambient_temp,
+                "ambient_hum": ambient_hum,
+                "ambient_valid": ambient_temp is not None and ambient_hum is not None,
             }
 
     def record_heartbeat(self, data: Dict[str, Any], remote_ip: Optional[str]) -> Dict[str, Any]:
@@ -216,6 +259,7 @@ class RobotManager:
             self.state["previous_expression"] = self.state["expression"]
             self.state["expression"] = expr
             self.state["expression_source"] = source
+            self.state["oled"]["summary_text"] = f"Face: {expr.capitalize()}"
             self.state["oled"]["sync_seq"] += 1
             self.state["oled"]["last_synced_at"] = _iso_now()
             return dict(self._refresh_locked())
@@ -231,14 +275,25 @@ class RobotManager:
             if action == "center":
                 self.state["servos"]["head_angle"] = settings["head_center_angle"]
                 self.state["servos"]["bottom_angle"] = settings["bottom_center_angle"]
+                self.state["oled"]["summary_text"] = (
+                    f"Centered H:{self.state['servos']['head_angle']} B:{self.state['servos']['bottom_angle']}"
+                )
+            elif action == "scan":
+                self.state["servos"]["head_angle"] = max(0, settings["head_center_angle"] - 30)
+                self.state["oled"]["summary_text"] = "Head Scan Active"
             else:
                 if isinstance(head_angle, (int, float)):
                     self.state["servos"]["head_angle"] = max(0, min(180, round(head_angle)))
                 if isinstance(bottom_angle, (int, float)):
                     self.state["servos"]["bottom_angle"] = max(0, min(180, round(bottom_angle)))
+                self.state["oled"]["summary_text"] = (
+                    f"Servo H:{self.state['servos']['head_angle']} B:{self.state['servos']['bottom_angle']}"
+                )
 
             self.state["servos"]["last_command_at"] = _iso_now()
             self.state["servos"]["command_seq"] += 1
+            self.state["oled"]["sync_seq"] += 1
+            self.state["oled"]["last_synced_at"] = _iso_now()
             return dict(self._refresh_locked())
 
     def set_oled(self, enabled: Optional[bool], summary_text: Optional[str]) -> Dict[str, Any]:
@@ -270,6 +325,9 @@ class RobotManager:
             self.state["settings"] = updated
             self.state["oled"]["enabled"] = updated["oled_enabled"]
             self.state["servos"]["auto_scan_active"] = updated["servo_auto_scan"]
+            self.state["weather"]["enabled"] = updated.get("location_weather_enabled", True)
+            if updated.get("weather_location"):
+                self.state["weather"]["location_name"] = updated["weather_location"]
             self.state["oled"]["sync_seq"] += 1
             self.state["servos"]["command_seq"] += 1
             return dict(self._refresh_locked())
@@ -280,8 +338,87 @@ class RobotManager:
             self.state["settings"] = reset
             self.state["servos"]["head_angle"] = reset["head_center_angle"]
             self.state["servos"]["bottom_angle"] = reset["bottom_center_angle"]
+            self.state["weather"]["enabled"] = reset.get("location_weather_enabled", True)
             self.state["oled"]["sync_seq"] += 1
             self.state["servos"]["command_seq"] += 1
+            return dict(self._refresh_locked())
+
+    def fetch_weather(
+        self,
+        location: Optional[str] = None,
+        lat: Optional[float] = None,
+        lon: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        settings = get_settings()
+        resolved_lat = lat if isinstance(lat, (int, float)) else settings.get("weather_lat")
+        resolved_lon = lon if isinstance(lon, (int, float)) else settings.get("weather_lon")
+        resolved_name = (location if location is not None else settings.get("weather_location") or "").strip()
+
+        if location and location.strip():
+            q = urllib.parse.quote(location.strip())
+            geo_url = f"https://geocoding-api.open-meteo.com/v1/search?name={q}&count=1&language=en&format=json"
+            with urllib.request.urlopen(geo_url, timeout=5) as resp:
+                geo_data = json.loads(resp.read().decode("utf-8"))
+            results = geo_data.get("results") or []
+            if not results:
+                raise ValueError(f"Location '{location.strip()}' was not found.")
+            match = results[0]
+            resolved_lat = round(float(match["latitude"]), 4)
+            resolved_lon = round(float(match["longitude"]), 4)
+            parts = [p for p in (match.get("name"), match.get("admin1"), match.get("country")) if p]
+            resolved_name = ", ".join(parts[:2])
+        elif resolved_lat is not None and resolved_lon is not None and not resolved_name:
+            try:
+                rev_url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={resolved_lat}&lon={resolved_lon}"
+                req = urllib.request.Request(rev_url, headers={"User-Agent": "TreeckoBot/1.0"})
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                    rev_data = json.loads(resp.read().decode("utf-8"))
+                addr = rev_data.get("address") or {}
+                place = addr.get("city") or addr.get("town") or addr.get("village") or addr.get("state")
+                if place:
+                    parts = [p for p in (place, addr.get("country")) if p]
+                    resolved_name = ", ".join(parts)
+            except Exception:
+                pass
+            if not resolved_name:
+                resolved_name = f"{resolved_lat:.2f}, {resolved_lon:.2f}"
+
+        if resolved_lat is None or resolved_lon is None:
+            raise ValueError("Enter a city name or click Use GPS to set your location.")
+
+        w_url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={resolved_lat}&longitude={resolved_lon}"
+            "&current=temperature_2m,relative_humidity_2m&timezone=auto"
+        )
+        with urllib.request.urlopen(w_url, timeout=5) as resp:
+            w_data = json.loads(resp.read().decode("utf-8"))
+        current = w_data.get("current") or {}
+        temp = current.get("temperature_2m")
+        hum = current.get("relative_humidity_2m")
+        if not isinstance(temp, (int, float)) or not isinstance(hum, (int, float)):
+            raise ValueError("Weather API response missing temperature or humidity.")
+
+        updated = update_settings(
+            {
+                "weather_location": resolved_name,
+                "weather_lat": resolved_lat,
+                "weather_lon": resolved_lon,
+            }
+        )
+        with self._lock:
+            self.state["weather"] = {
+                "enabled": updated.get("location_weather_enabled", True),
+                "location_name": resolved_name or f"{resolved_lat:.2f}, {resolved_lon:.2f}",
+                "latitude": resolved_lat,
+                "longitude": resolved_lon,
+                "temperature_c": round(float(temp), 1),
+                "humidity_pct": round(float(hum)),
+                "fetched_at": _iso_now(),
+                "source": "open-meteo",
+                "error": None,
+            }
+            self.state["oled"]["sync_seq"] += 1
+            self.state["oled"]["last_synced_at"] = _iso_now()
             return dict(self._refresh_locked())
 
     def record_webcam_emotion(
@@ -291,18 +428,32 @@ class RobotManager:
         detected_emotion: Optional[str],
         force_apply: bool,
         engine: str,
+        confidence: int = 100,
     ) -> Dict[str, Any]:
         with self._lock:
             settings = get_settings()
             self.state["webcam"]["active"] = webcam_active
             self.state["webcam"]["faces_detected"] = max(0, faces_detected)
             self.state["webcam"]["engine"] = engine
-            if detected_emotion in VALID_EXPRESSIONS:
+            if not webcam_active or self.state["webcam"]["faces_detected"] == 0 or detected_emotion not in VALID_EXPRESSIONS:
+                self.state["webcam"]["last_emotion"] = None
+            else:
                 self.state["webcam"]["last_emotion"] = detected_emotion
-                if (force_apply or settings["auto_emotion_mode"]) and self.state["expression"] != detected_emotion:
-                    self.state["previous_expression"] = self.state["expression"]
-                    self.state["expression"] = detected_emotion
-                    self.state["expression_source"] = "camera"
-                    self.state["oled"]["sync_seq"] += 1
-                    self.state["oled"]["last_synced_at"] = _iso_now()
+                if force_apply or settings["auto_emotion_mode"]:
+                    next_summary = (
+                        "Happy 100% :D"
+                        if detected_emotion == "happy" and confidence >= 95
+                        else f"Cam: {detected_emotion.capitalize()}"
+                    )
+                    if (
+                        self.state["expression"] != detected_emotion
+                        or self.state["oled"]["summary_text"] != next_summary
+                    ):
+                        self.state["previous_expression"] = self.state["expression"]
+                        self.state["expression"] = detected_emotion
+                        self.state["expression_source"] = "camera"
+                        self.state["oled"]["summary_text"] = next_summary
+                        self.state["oled"]["sync_seq"] += 1
+                        self.state["oled"]["last_synced_at"] = _iso_now()
             return dict(self._refresh_locked())
+
