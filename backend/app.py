@@ -150,6 +150,11 @@ def chat_endpoint():
     current_status = robot.get_status()
     user_msg = add_chat_message("user", message, "user_input", None)
     bot_output = generate_chatbot_reply(message, current_status)
+    # Rule-based bot handles sensors/greetings/jokes; anything else goes to Gemini (if a key is set)
+    if bot_output.get("intent") == "fallback" and os.environ.get("GEMINI_API_KEY", "").strip():
+        ai_output = gemini_chat_reply(message, current_status)
+        if ai_output:
+            bot_output = ai_output
     bot_msg = add_chat_message(
         "bot",
         bot_output["reply"],
@@ -286,47 +291,46 @@ def vision_detect():
 
 
 # ---------------------------------------------------------------------------
-# Gemini AI answers for questions outside the 10 preset ones.
-# Set GEMINI_API_KEY in Render -> Environment (free key from https://aistudio.google.com/apikey).
+# Gemini AI (free tier): voice-assistant answers + chatbot fallback.
+# Set GEMINI_API_KEY in Render -> Environment (free key: https://aistudio.google.com/apikey).
 # Optional: GEMINI_MODEL (default gemini-3.1-flash-lite).
+# Uses the same Gemini REST API that the `google-genai` SDK (from google import genai) calls.
 # ---------------------------------------------------------------------------
 _ai_calls: list = []
 AI_MAX_PER_MINUTE = 12  # protects the free-tier quota
 
+ROBOT_PERSONA = (
+    "You are Treecko Bot, a friendly small desk companion robot with an OLED face, an ESP32 brain, "
+    "a DHT11 temperature sensor, an ultrasonic sensor, a PIR motion sensor and two servos. "
+    "Answer in at most two short sentences, plain text only: no markdown, no lists, no emojis. "
+    "Be simple, warm and clear. You may use a little friendly Tamil-English if the user does."
+)
 
-@app.route("/api/ask", methods=["POST"])
-def ask_ai():
+
+class GeminiError(Exception):
+    def __init__(self, message: str, status: int = 502):
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def gemini_generate(contents: list, system_text: str = ROBOT_PERSONA, max_tokens: int = 400) -> str:
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not api_key:
-        return jsonify({"error": "AI is not set up. Add GEMINI_API_KEY in Render > Environment."}), 503
-
-    data = request.get_json(silent=True) or {}
-    question = str(data.get("question") or "").strip()[:300]
-    if not question:
-        return jsonify({"error": "Question is required."}), 400
+        raise GeminiError("AI is not set up. Add GEMINI_API_KEY in Render > Environment.", 503)
 
     now = time.time()
     _ai_calls[:] = [t for t in _ai_calls if now - t < 60]
     if len(_ai_calls) >= AI_MAX_PER_MINUTE:
-        return jsonify({"error": "Too many questions. Please wait a minute."}), 429
+        raise GeminiError("Too many questions. Please wait a minute.", 429)
     _ai_calls.append(now)
 
     model = os.environ.get("GEMINI_MODEL", "gemini-3.1-flash-lite").strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     body = {
-        "systemInstruction": {
-            "parts": [
-                {
-                    "text": (
-                        "You are Treecko Bot, a friendly small desk robot with an OLED face. "
-                        "Answer in at most two short sentences, in plain text only: no markdown, "
-                        "no lists, no emojis. Be simple and clear."
-                    )
-                }
-            ]
-        },
-        "contents": [{"role": "user", "parts": [{"text": question}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 400},
+        "systemInstruction": {"parts": [{"text": system_text}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": max_tokens},
     }
     req = urllib.request.Request(
         url,
@@ -343,9 +347,9 @@ def ask_ai():
             detail = json.loads(exc.read().decode("utf-8")).get("error", {}).get("message", "")
         except Exception:
             pass
-        return jsonify({"error": f"Gemini error {exc.code}: {detail or exc.reason}"}), 502
+        raise GeminiError(f"Gemini error {exc.code}: {detail or exc.reason}") from exc
     except Exception as exc:
-        return jsonify({"error": f"Could not reach Gemini: {exc}"}), 502
+        raise GeminiError(f"Could not reach Gemini: {exc}") from exc
 
     try:
         parts = payload["candidates"][0]["content"]["parts"]
@@ -353,8 +357,60 @@ def ask_ai():
     except Exception:
         answer = ""
     if not answer:
-        return jsonify({"error": "Gemini returned no answer."}), 502
-    return jsonify({"answer": answer[:400], "model": model})
+        raise GeminiError("Gemini returned no answer.")
+    return answer[:400]
+
+
+@app.route("/api/ask", methods=["POST"])
+def ask_ai():
+    data = request.get_json(silent=True) or {}
+    question = str(data.get("question") or "").strip()[:300]
+    if not question:
+        return jsonify({"error": "Question is required."}), 400
+    try:
+        answer = gemini_generate([{"role": "user", "parts": [{"text": question}]}])
+    except GeminiError as exc:
+        return jsonify({"error": exc.message}), exc.status
+    return jsonify({"answer": answer})
+
+
+def _sensor_context(status: dict) -> str:
+    s = status.get("sensors", {}) or {}
+    bits = []
+    if s.get("dht_valid") and s.get("temperature_c") is not None:
+        bits.append(f"room temperature {s['temperature_c']:.1f} C")
+        if s.get("humidity_pct") is not None:
+            bits.append(f"humidity {s['humidity_pct']:.0f} percent")
+    if s.get("distance_cm") is not None:
+        bits.append(f"nearest object {s['distance_cm']:.0f} cm away")
+    return ("Live sensor readings: " + ", ".join(bits) + ".") if bits else ""
+
+
+def gemini_chat_reply(message: str, status: dict):
+    """Multi-turn chat with memory (last 8 messages). Returns a chatbot output dict or None."""
+    history = get_chat_history(9)[:-1]  # exclude the message that was just saved
+    contents = []
+    for m in history[-8:]:
+        role = "user" if m.get("sender") == "user" else "model"
+        text = str(m.get("text") or "").strip()
+        if text:
+            contents.append({"role": role, "parts": [{"text": text}]})
+    contents.append({"role": "user", "parts": [{"text": message}]})
+    # Gemini needs the conversation to start with a user turn
+    while contents and contents[0]["role"] != "user":
+        contents.pop(0)
+    system = ROBOT_PERSONA + " " + _sensor_context(status)
+    try:
+        reply = gemini_generate(contents, system)
+    except GeminiError:
+        return None
+    return {
+        "reply": reply,
+        "intent": "ai_chat",
+        "suggested_expression": "happy",
+        "oled_summary": reply[:20],
+        "trigger_greeting": False,
+    }
 
 
 @app.route("/api/tts", methods=["POST"])
