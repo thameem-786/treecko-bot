@@ -193,6 +193,7 @@ export function LiveCameraView({
   const [cameraOn, setCameraOn] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [facesCount, setFacesCount] = useState(0);
+  const [emotionStatus, setEmotionStatus] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
   const [detectedEmotion, setDetectedEmotion] = useState<ExpressionType | null>(null);
   const [confidencePct, setConfidencePct] = useState(0);
   const [engineLabel, setEngineLabel] = useState<'browser-faceapi' | 'browser-facedetector' | 'browser-canvas' | 'opencv-haar'>('browser-canvas');
@@ -295,8 +296,11 @@ export function LiveCameraView({
 
     let cancelled = false;
     let faceConfirmStreak = 0;
+    setEmotionStatus(emotionModelReady() ? 'ready' : 'loading');
     void loadEmotionModel().then((ok) => {
-      if (ok && !cancelled) setEngineLabel('browser-faceapi');
+      if (cancelled) return;
+      setEmotionStatus(ok ? 'ready' : 'failed');
+      if (ok) setEngineLabel('browser-faceapi');
     });
     let emotionBusy = false;
 
@@ -517,6 +521,19 @@ export function LiveCameraView({
                   {cameraOn && detectedEmotion ? `${detectedEmotion} ${confidencePct}%` : 'Standby'}
                 </span>
               </p>
+              {cameraOn && emotionStatus !== 'idle' && (
+                <p className="mt-1 text-[11px] font-medium">
+                  {emotionStatus === 'loading' && (
+                    <span className="text-amber-600 dark:text-amber-300">Emotion AI: loading model… (first start takes a few seconds)</span>
+                  )}
+                  {emotionStatus === 'ready' && (
+                    <span className="text-emerald-600 dark:text-emerald-300">Emotion AI: ready — real faces only (not emoji or drawings)</span>
+                  )}
+                  {emotionStatus === 'failed' && (
+                    <span className="text-rose-600 dark:text-rose-300">Emotion AI: could not load — basic face detection only (always shows Happy)</span>
+                  )}
+                </p>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
