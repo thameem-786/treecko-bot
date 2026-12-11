@@ -1,8 +1,9 @@
 import base64
+import io
 import os
 from datetime import datetime, timezone
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, jsonify, request, send_file, send_from_directory
 from flask_cors import CORS
 
 from chatbot import generate_chatbot_reply
@@ -25,6 +26,15 @@ except Exception:
     OPENCV_AVAILABLE = False
     _FACE_CASCADE = None
     _SMILE_CASCADE = None
+
+# Optional cloud text-to-speech used when the browser has no speech voices (e.g. Linux without speech-dispatcher)
+try:
+    from gtts import gTTS
+
+    TTS_AVAILABLE = True
+except Exception:
+    gTTS = None
+    TTS_AVAILABLE = False
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 init_database()
@@ -269,6 +279,24 @@ def vision_detect():
         )
     except Exception as exc:
         return jsonify({"error": f"OpenCV processing error: {exc}"}), 500
+
+
+@app.route("/api/tts", methods=["POST"])
+def text_to_speech():
+    """Return an MP3 of the given text so the dashboard can play it on ANY laptop speaker."""
+    if not TTS_AVAILABLE:
+        return jsonify({"error": "gTTS is not installed on the server."}), 503
+    data = request.get_json(silent=True) or {}
+    text = str(data.get("text") or "").strip()[:400]
+    if not text:
+        return jsonify({"error": "Text is required."}), 400
+    try:
+        buf = io.BytesIO()
+        gTTS(text=text, lang="en", tld="co.in").write_to_fp(buf)
+        buf.seek(0)
+        return send_file(buf, mimetype="audio/mpeg", max_age=3600)
+    except Exception as exc:  # network / rate-limit problems
+        return jsonify({"error": f"Text-to-speech failed: {exc}"}), 502
 
 
 @app.route("/", defaults={"path": ""})

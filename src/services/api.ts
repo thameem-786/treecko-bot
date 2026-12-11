@@ -70,6 +70,26 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  // Server-side text-to-speech (MP3) used when the browser has no speech voices
+  fetchTtsAudio: async (text: string): Promise<Blob> => {
+    const res = await fetch('/api/tts', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok) {
+      let msg = `Cloud voice failed (HTTP ${res.status})`;
+      try {
+        const j = (await res.json()) as { error?: string };
+        if (j.error) msg = j.error;
+      } catch {
+        /* ignore */
+      }
+      throw new Error(msg);
+    }
+    return res.blob();
+  },
+
   getChatHistory: () => request<{ messages: ChatMessage[] }>('/api/chat'),
 
   sendChatMessage: (message: string) =>
